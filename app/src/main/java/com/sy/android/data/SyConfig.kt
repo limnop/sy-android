@@ -32,14 +32,19 @@ class SyConfig(private val context: Context) {
         get() = prefs.getString("username", "") ?: ""
         set(value) = prefs.edit().putString("username", value.trim().lowercase()).apply()
 
-    /** Saved right after creating a new circle so user can import it into Aegis anytime until dismissed. */
-    var pendingTotpSecret: String?
-        get() = prefs.getString("pending_totp_secret", null)
-        set(value) = prefs.edit().putString("pending_totp_secret", value).apply()
-
+    // Never persist new enrollment secrets. Consume legacy preferences on first access.
     var pendingOtpauthUri: String?
-        get() = prefs.getString("pending_otpauth_uri", null)
-        set(value) = prefs.edit().putString("pending_otpauth_uri", value).apply()
+        get() {
+            if (prefs.contains("pending_otpauth_uri")) {
+                pending = prefs.getString("pending_otpauth_uri", null)
+                prefs.edit().remove("pending_otpauth_uri").remove("pending_totp_secret").apply()
+            }
+            return pending
+        }
+        set(value) {
+            pending = value
+            prefs.edit().remove("pending_otpauth_uri").remove("pending_totp_secret").apply()
+        }
 
     var deviceIdHex: String
         get() {
@@ -108,6 +113,7 @@ class SyConfig(private val context: Context) {
     }
 
     fun clearPairing() {
+        pending = null
         prefs.edit()
             .remove("server")
             .remove("cert_sha256")
@@ -119,6 +125,7 @@ class SyConfig(private val context: Context) {
     }
 
     companion object {
+        private var pending: String? = null
         fun defaultDeviceName(): String {
             val model = Build.MODEL?.trim().orEmpty()
             return if (model.isNotEmpty()) model else "Android"

@@ -9,6 +9,13 @@ import org.junit.Test
 
 class SyProtoTest {
     @Test
+    fun circleRustWire() {
+        val request = Frame.CircleControl("a", 1, "123456", "a")
+        assertArrayEquals(byteArrayOf(15, 1, 97, 1, 6, 49, 50, 51, 52, 53, 54, 1, 97), request.encode())
+        assertEquals(Frame.CircleStatus(900), Frame.decode(byteArrayOf(16, 132.toByte(), 7)))
+    }
+
+    @Test
     fun frameRoundtrip() {
         val frames = listOf(
             Frame.Hello(PROTOCOL_VERSION, ByteArray(16) { 1 }),
@@ -31,6 +38,8 @@ class SyProtoTest {
             Frame.ClipDecision(ByteArray(16) { 5 }, false),
             Frame.Ping,
             Frame.Pong,
+            Frame.CircleControl("alice", 1, "123456", "alice"),
+            Frame.CircleStatus(900),
         )
         for (f in frames) {
             val encoded = f.encode()

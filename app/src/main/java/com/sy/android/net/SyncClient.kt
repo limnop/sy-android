@@ -35,10 +35,48 @@ private const val MAX_REPS = 32
 private const val MAX_INFLIGHT = 4
 
 object SyncPairing {
+    suspend fun control(addr: String, pin: String, user: String, action: Int, confirmation: String,
+                        device: ByteArray, keys: Keys?, code: String): Long = withContext(Dispatchers.IO) {
+        require(pin.isNotBlank())
+        val bundle = TofuTls.buildClient(pin)
+        val req = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+        require(req.url.isHttps) { "配对及圈子管理必须使用 wss://" }
+        val result = CompletableDeferred<Long>()
+        val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(Frame.Hello(PROTOCOL_VERSION, device).encode().toByteString())
+            }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                try {
+                    when (val f = Frame.decode(bytes.toByteArray())) {
+                        is Frame.Challenge -> {
+                            val proof = keys?.let {
+                                SyCrypto.authResponseV2(it.authKey, f.nonce, device, "circle/$action/$user").toHex()
+                            } ?: code
+                            webSocket.send(Frame.CircleControl(user, action, proof, confirmation).encode().toByteString())
+                        }
+                        is Frame.CircleStatus -> result.complete(f.remaining)
+                        is Frame.AuthFail -> result.completeExceptionally(IllegalArgumentException(f.reason))
+                        else -> error("服务端未支持圈子管理")
+                    }
+                } catch (e: Exception) { result.completeExceptionally(e) }
+            }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                result.completeExceptionally(t)
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                result.completeExceptionally(IllegalStateException("未收到注销状态，请检查服务器版本"))
+            }
+        })
+        try { kotlinx.coroutines.withTimeout(15000) { result.await() } }
+        finally { ws.cancel(); bundle.client.dispatcher.executorService.shutdown() }
+    }
+
     /** Connects to server over TLS without pin to retrieve its certificate SHA-256 fingerprint (TOFU). */
     suspend fun probeFingerprint(addr: String): String = withContext(Dispatchers.IO) {
         val bundle = TofuTls.buildClient(null)
         val req = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+        require(req.url.isHttps) { "配对及圈子管理必须使用 wss://" }
         val done = CompletableDeferred<String>()
         val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -62,7 +100,6 @@ object SyncPairing {
 
     data class RegisterResult(
         val keys: Keys,
-        val totpSecret: String,
         val otpauthUri: String,
     )
 
@@ -76,6 +113,7 @@ object SyncPairing {
     ): RegisterResult = withContext(Dispatchers.IO) {
         val bundle = TofuTls.buildClient(certSha256)
         val req = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+        require(req.url.isHttps) { "配对及圈子管理必须使用 wss://" }
         val result = CompletableDeferred<RegisterResult>()
 
         val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {
@@ -94,7 +132,6 @@ object SyncPairing {
                             result.complete(
                                 RegisterResult(
                                     keys = Keys(f.deviceToken, f.encKey),
-                                    totpSecret = f.totpSecret,
                                     otpauthUri = f.otpauthUri,
                                 )
                             )
@@ -134,6 +171,7 @@ object SyncPairing {
     ): Keys = withContext(Dispatchers.IO) {
         val bundle = TofuTls.buildClient(certSha256)
         val req = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+        require(req.url.isHttps) { "配对及圈子管理必须使用 wss://" }
         val result = CompletableDeferred<Keys>()
 
         val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {

@@ -1,5 +1,6 @@
 package com.sy.android.ui
 
+import androidx.compose.ui.graphics.asImageBitmap
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -237,6 +238,7 @@ private fun SyncTab(
             }
 
             AegisExportCard(config = config)
+            CirclePanel(config, config.server, config.certSha256, config.username, null)
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!serviceState.running) {
@@ -341,48 +343,34 @@ private fun ShizukuStatusCard() {
 @Composable
 private fun AegisExportCard(config: SyConfig) {
     val context = LocalContext.current
-    var secret by remember { mutableStateOf(config.pendingTotpSecret) }
-    var otpUri by remember { mutableStateOf(config.pendingOtpauthUri) }
-    if (secret.isNullOrBlank() || otpUri.isNullOrBlank()) return
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("保存 Aegis 验证码密钥", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "你刚刚创建了新同步圈「${config.username}」。请把下方 TOTP 密钥导入 Aegis，后续其他设备只需「用户名 + Aegis 6位验证码」即可加入：",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Text(
-                secret!!,
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = {
-                    runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(otpUri!!)))
-                    }.onFailure {
-                        Toast.makeText(context, "未找到 Aegis 或 TOTP 应用，请点复制密钥手动导入", Toast.LENGTH_LONG).show()
-                    }
-                }) { Text("一键导入 Aegis") }
-
-                OutlinedButton(onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("totp", secret!!))
-                    Toast.makeText(context, "已复制 Base32 密钥", Toast.LENGTH_SHORT).show()
-                }) { Text("复制密钥") }
-            }
-            TextButton(onClick = {
-                config.pendingTotpSecret = null
-                config.pendingOtpauthUri = null
-                secret = null
-                otpUri = null
-            }) { Text("我已在 Aegis 保存，隐藏此卡片") }
-        }
+    var enrollment by remember { mutableStateOf(config.pendingOtpauthUri) }
+    val uri = enrollment ?: return
+    val bitmap = remember(uri) {
+        val matrix = com.google.zxing.qrcode.QRCodeWriter().encode(uri, com.google.zxing.BarcodeFormat.QR_CODE, 720, 720)
+        android.graphics.Bitmap.createBitmap(IntArray(720 * 720) {
+            if (matrix[it % 720, it / 720]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+        }, 720, 720, android.graphics.Bitmap.Config.ARGB_8888)
     }
+    AlertDialog(
+        onDismissRequest = {},
+        properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+        title = { Text("保存「${config.username}」的 Aegis 密钥") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("用 Aegis 扫码或在本机导入。确认保存后不再显示，请勿分享二维码。")
+                androidx.compose.foundation.Image(bitmap.asImageBitmap(), "Aegis 配对二维码", Modifier.fillMaxWidth())
+                TextButton(onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)).setPackage("com.beemdevelopment.aegis"))
+                    }.onFailure { Toast.makeText(context, "未找到 Aegis，请使用其他设备扫码", Toast.LENGTH_LONG).show() }
+                }) { Text("在本机 Aegis 中打开") }
+            }
+        },
+        confirmButton = { Button(onClick = {
+            config.pendingOtpauthUri = null
+            enrollment = null
+        }) { Text("已保存，关闭") } },
+    )
 }
 
 private data class ServerPreset(
@@ -536,7 +524,6 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
                                     config.server = activeServer
                                     config.certSha256 = activeFingerprint
                                     config.username = username.trim().lowercase()
-                                    config.pendingTotpSecret = null
                                     config.pendingOtpauthUri = null
                                     config.saveKeys(keys)
                                 }.onSuccess {
@@ -549,6 +536,7 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(if (busy) "正在校验 Aegis 验证码..." else "验证并加入同步圈") }
+                    CirclePanel(config, activeServer, activeFingerprint, username, totpCode) { totpCode = "" }
                 } else {
                     Text(
                         "提交后将自动创建独立同步圈并生成 Aegis TOTP 密钥（用户名不可重复）。",
@@ -572,7 +560,6 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
                                     config.server = activeServer
                                     config.certSha256 = activeFingerprint
                                     config.username = username.trim().lowercase()
-                                    config.pendingTotpSecret = res.totpSecret
                                     config.pendingOtpauthUri = res.otpauthUri
                                     config.saveKeys(res.keys)
                                 }.onSuccess {

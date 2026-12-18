@@ -44,6 +44,8 @@ sealed class Frame {
     /** 13 */
     data class ClipDecision(val id: ByteArray, val receive: Boolean) : Frame()
     data object Pong : Frame()
+    data class CircleControl(val username: String, val action: Int, val proof: String, val confirmation: String) : Frame()
+    data class CircleStatus(val remaining: Long) : Frame()
 
     fun encode(): ByteArray {
         val w = PostcardWriter()
@@ -113,6 +115,17 @@ sealed class Frame {
                 w.writeBool(receive)
             }
             Pong -> w.writeVarint(13)
+            is CircleControl -> {
+                w.writeVarint(15)
+                w.writeString(username)
+                w.writeVarint(action.toLong())
+                w.writeString(proof)
+                w.writeString(confirmation)
+            }
+            is CircleStatus -> {
+                w.writeVarint(16)
+                w.writeVarint(remaining)
+            }
         }
         return w.toByteArray()
     }
@@ -135,6 +148,8 @@ sealed class Frame {
                 11 -> ClipAbort(r.readFixedBytes(16))
                 12 -> Ping
                 13 -> Pong
+                15 -> CircleControl(r.readString(), r.readVarint().toInt(), r.readString(), r.readString())
+                16 -> CircleStatus(r.readVarint())
                 14 -> ClipDecision(r.readFixedBytes(16), r.readBool())
                 else -> throw IllegalArgumentException("Unknown Frame tag: $tag")
             }
