@@ -1,1 +1,9 @@
-/target
+/build
+/app/build
+/.gradle
+/local.properties
+/.idea
+*.iml
+*.apk
+*.keystore
+*.jks

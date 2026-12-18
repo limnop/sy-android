@@ -1,0 +1,355 @@
+package com.sy.android.net
+
+import android.util.Log
+import com.sy.android.clipboard.ClipItem
+import com.sy.android.clipboard.ClipPayload
+import com.sy.android.clipboard.ClipRep
+import com.sy.android.clipboard.INLINE_THRESHOLD
+import com.sy.android.proto.CHUNK_SIZE
+import com.sy.android.clipboard.byteDigest
+import com.sy.android.proto.ClipMeta
+import com.sy.android.proto.Frame
+import com.sy.android.proto.Keys
+import com.sy.android.proto.PROTOCOL_VERSION
+import com.sy.android.proto.Representation
+import com.sy.android.proto.StreamDecryptor
+import com.sy.android.proto.StreamEncryptor
+import com.sy.android.proto.SyCrypto
+import com.sy.android.proto.toHex
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicLong
+
+private const val TAG = "SyNet"
+private const val MAX_REPS = 32
+private const val MAX_INFLIGHT = 4
+
+object SyncPairing {
+    /** Connects to server over TLS without pin to retrieve its certificate SHA-256 fingerprint (TOFU). */
+    suspend fun probeFingerprint(addr: String): String = withContext(Dispatchers.IO) {
+        val bundle = TofuTls.buildClient(null)
+        val req = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+        val done = CompletableDeferred<String>()
+        val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val fp = bundle.capturedFingerprint.get()
+                webSocket.close(1000, "probe")
+                if (fp != null) done.complete(fp) else done.completeExceptionally(IllegalStateException("No certificate"))
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val fp = bundle.capturedFingerprint.get()
+                if (fp != null) done.complete(fp) else done.completeExceptionally(t)
+            }
+        })
+        try {
+            done.await()
+        } finally {
+            ws.cancel()
+            bundle.client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    data class RegisterResult(
+        val keys: Keys,
+        val totpSecret: String,
+        val otpauthUri: String,
+    )
+
+    /** Registers a brand-new unique sync circle on sy-server and returns keys + Aegis TOTP secret. */
+    suspend fun registerCircle(
+        addr: String,
+        certSha256: String,
+        username: String,
+        deviceName: String,
+        deviceId: ByteArray,
+    ): RegisterResult = withContext(Dispatchers.IO) {
+        val bundle = TofuTls.buildClient(certSha256)
+        val req = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+        val result = CompletableDeferred<RegisterResult>()
+
+        val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(Frame.Hello(PROTOCOL_VERSION, deviceId).encode().toByteString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                try {
+                    when (val f = Frame.decode(bytes.toByteArray())) {
+                        is Frame.Challenge -> {
+                            webSocket.send(Frame.Register(username.trim().lowercase(), deviceName).encode().toByteString())
+                        }
+                        is Frame.RegisterOk -> {
+                            webSocket.close(1000, "registered")
+                            result.complete(
+                                RegisterResult(
+                                    keys = Keys(f.deviceToken, f.encKey),
+                                    totpSecret = f.totpSecret,
+                                    otpauthUri = f.otpauthUri,
+                                )
+                            )
+                        }
+                        is Frame.AuthFail -> {
+                            webSocket.close(1000, "register fail")
+                            result.completeExceptionally(IllegalArgumentException(f.reason))
+                        }
+                        else -> {}
+                    }
+                } catch (e: Exception) {
+                    webSocket.cancel()
+                    result.completeExceptionally(e)
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                result.completeExceptionally(t)
+            }
+        })
+        try {
+            result.await()
+        } finally {
+            ws.cancel()
+            bundle.client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    /** Joins an existing sync circle using username + 6-digit Aegis TOTP code. */
+    suspend fun joinCircle(
+        addr: String,
+        certSha256: String,
+        username: String,
+        totpCode: String,
+        deviceName: String,
+        deviceId: ByteArray,
+    ): Keys = withContext(Dispatchers.IO) {
+        val bundle = TofuTls.buildClient(certSha256)
+        val req = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+        val result = CompletableDeferred<Keys>()
+
+        val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(Frame.Hello(PROTOCOL_VERSION, deviceId).encode().toByteString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                try {
+                    when (val f = Frame.decode(bytes.toByteArray())) {
+                        is Frame.Challenge -> {
+                            webSocket.send(
+                                Frame.Join(username.trim().lowercase(), totpCode.trim(), deviceName)
+                                    .encode()
+                                    .toByteString()
+                            )
+                        }
+                        is Frame.JoinOk -> {
+                            webSocket.close(1000, "joined")
+                            result.complete(Keys(f.deviceToken, f.encKey))
+                        }
+                        is Frame.AuthFail -> {
+                            webSocket.close(1000, "join fail")
+                            result.completeExceptionally(IllegalArgumentException(f.reason))
+                        }
+                        else -> {}
+                    }
+                } catch (e: Exception) {
+                    webSocket.cancel()
+                    result.completeExceptionally(e)
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                result.completeExceptionally(t)
+            }
+        })
+        try {
+            result.await()
+        } finally {
+            ws.cancel()
+            bundle.client.dispatcher.executorService.shutdown()
+        }
+    }
+}
+
+data class ReceivedClip(
+    val id: ByteArray,
+    val createdMs: Long,
+    val fromDevice: ByteArray,
+    val source: String,
+    val clip: ClipItem,
+)
+
+class IncomingAccumulator(
+    val id: ByteArray,
+    val from: ByteArray,
+    private val dec: StreamDecryptor,
+    private val spoolDir: File,
+    private val maxItemBytes: Long,
+) {
+    var meta: ClipMeta? = null
+        private set
+    private var curRep = 0
+    private var curWritten = 0L
+    private var curMem = ByteArrayOutputStream()
+    private var curFile: File? = null
+    private var curOut: FileOutputStream? = null
+    private val doneReps = mutableListOf<ClipRep>()
+    private var finished = false
+
+    fun feed(data: ByteArray, last: Boolean): Boolean {
+        val pt = dec.open(data, last)
+        if (meta == null) {
+            val m = ClipMeta.decode(pt)
+            require(m.reps.isNotEmpty() && m.reps.size <= MAX_REPS) { "Invalid rep count: ${m.reps.size}" }
+            require(m.reps.all { it.len <= maxItemBytes }) { "Representation exceeds local limit ($maxItemBytes B)" }
+            meta = m
+            advanceEmptyReps()
+        } else {
+            var off = 0
+            while (off < pt.size) {
+                val m = meta!!
+                require(curRep < m.reps.size) { "More data than announced" }
+                val r = m.reps[curRep]
+                val need = (r.len - curWritten).toInt()
+                val take = minOf(pt.size - off, need)
+                if (r.len > INLINE_THRESHOLD) {
+                    if (curOut == null) {
+                        spoolDir.mkdirs()
+                        val f = File(spoolDir, "dl-${seqGen.incrementAndGet()}.tmp")
+                        curFile = f
+                        curOut = FileOutputStream(f)
+                    }
+                    curOut!!.write(pt, off, take)
+                } else {
+                    curMem.write(pt, off, take)
+                }
+                curWritten += take
+                off += take
+
+                if (curWritten == r.len) {
+                    val payload = if (curOut != null) {
+                        curOut!!.close()
+                        curOut = null
+                        val f = curFile!!
+                        curFile = null
+                        ClipPayload.TempFile(f)
+                    } else {
+                        val b = curMem.toByteArray()
+                        curMem = ByteArrayOutputStream()
+                        ClipPayload.Mem(b)
+                    }
+                    doneReps.add(ClipRep(r.mime, r.len, r.fileName, payload))
+                    curWritten = 0L
+                    curRep++
+                    advanceEmptyReps()
+                }
+            }
+        }
+        if (last) {
+            val expected = meta?.reps?.size ?: 0
+            require(curRep == expected) { "Truncated item ($curRep/$expected reps)" }
+            finished = true
+        }
+        return last
+    }
+
+    private fun advanceEmptyReps() {
+        val m = meta ?: return
+        while (curRep < m.reps.size && m.reps[curRep].len == 0L) {
+            val r = m.reps[curRep]
+            doneReps.add(ClipRep(r.mime, 0L, r.fileName, ClipPayload.Mem(ByteArray(0))))
+            curRep++
+        }
+    }
+
+    fun toReceivedClip(): ReceivedClip {
+        val m = meta!!
+        return ReceivedClip(
+            id = id,
+            createdMs = m.createdUnixMs,
+            fromDevice = from,
+            source = m.source.ifBlank { from.toHex().take(8) },
+            clip = ClipItem(doneReps.toList()),
+        )
+    }
+
+    fun abort() {
+        if (finished) return
+        runCatching { curOut?.close() }
+        curFile?.delete()
+        doneReps.forEach { it.payload.deleteIfTemp() }
+    }
+
+    companion object {
+        private val seqGen = AtomicLong(1)
+    }
+}
+
+object ClipStreamer {
+    fun sendClip(
+        ws: WebSocket,
+        keys: Keys,
+        deviceId: ByteArray,
+        itemId: ByteArray,
+        createdMs: Long,
+        source: String,
+        clip: ClipItem,
+    ) {
+        val enc = StreamEncryptor.create(keys.encKey, itemId)
+        val meta = ClipMeta(
+            createdUnixMs = createdMs,
+            reps = clip.reps.map { Representation(it.mime, it.len, it.fileName) },
+            source = source,
+            digest = clip.transferDigest(),
+            primaryDigest = if (clip.reps.size > 1)
+                clip.primaryBinary()?.payload?.openInput()?.use { it.byteDigest() }.orEmpty() else "",
+        )
+        var remaining = clip.totalBytes
+        check(ws.send(Frame.ClipStart(itemId, deviceId, enc.prefix).encode().toByteString())) {
+            "WebSocket send failed (ClipStart)"
+        }
+        val metaLast = remaining == 0L
+        val metaCt = enc.seal(meta.encode(), metaLast)
+        check(ws.send(Frame.ClipChunk(itemId, metaLast, metaCt).encode().toByteString())) {
+            "WebSocket send failed (ClipMeta)"
+        }
+
+        val buf = ByteArray(CHUNK_SIZE)
+        for (rep in clip.reps) {
+            if (rep.len == 0L) continue
+            rep.payload.openInput().use { input ->
+                var repLeft = rep.len
+                while (repLeft > 0L) {
+                    val want = minOf(repLeft, CHUNK_SIZE.toLong()).toInt()
+                    var filled = 0
+                    while (filled < want) {
+                        val n = input.read(buf, filled, want - filled)
+                        if (n <= 0) {
+                            ws.send(Frame.ClipAbort(itemId).encode().toByteString())
+                            error("Payload shorter than announced")
+                        }
+                        filled += n
+                    }
+                    repLeft -= filled
+                    remaining -= filled
+                    val last = remaining == 0L
+                    val chunk = if (filled == buf.size) buf else buf.copyOf(filled)
+                    val ct = enc.seal(chunk, last)
+                    check(ws.send(Frame.ClipChunk(itemId, last, ct).encode().toByteString())) {
+                        "WebSocket send failed (ClipChunk)"
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "Sent item ${itemId.toHex().take(8)} (${clip.reps.size} reps, ${clip.totalBytes} B)")
+    }
+}

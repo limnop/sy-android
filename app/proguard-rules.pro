@@ -1,0 +1,4 @@
+-keep class dev.rikka.shizuku.** { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class android.content.IClipboard** { *; }
+-keep class android.content.IOnPrimaryClipChangedListener** { *; }
