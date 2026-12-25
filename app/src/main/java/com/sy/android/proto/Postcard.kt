@@ -46,6 +46,22 @@ sealed class Frame {
     data object Pong : Frame()
     data class CircleControl(val username: String, val action: Int, val proof: String, val confirmation: String) : Frame()
     data class CircleStatus(val remaining: Long) : Frame()
+    /** 17 */
+    data class DeviceInfo(val deviceType: String, val os: String) : Frame()
+    /** 18 */
+    data object DeviceListReq : Frame()
+    /** 19 */
+    data class DeviceListResp(val devices: List<DeviceEntry>) : Frame()
+    /** 20 */
+    data class ProbeReq(val target: ByteArray?) : Frame()
+    /** 21 */
+    data class ProbeResult(val results: List<ProbeEntry>) : Frame()
+    /** 22 */
+    data class ProbeNotice(val requester: ByteArray, val requesterName: String) : Frame()
+    /** 23 */
+    data class DirectStart(val id: ByteArray, val from: ByteArray, val target: ByteArray, val prefix: ByteArray) : Frame()
+    /** 24 */
+    data class DirectReject(val id: ByteArray, val reason: String) : Frame()
 
     fun encode(): ByteArray {
         val w = PostcardWriter()
@@ -126,6 +142,53 @@ sealed class Frame {
                 w.writeVarint(16)
                 w.writeVarint(remaining)
             }
+            is DeviceInfo -> {
+                w.writeVarint(17)
+                w.writeString(deviceType)
+                w.writeString(os)
+            }
+            DeviceListReq -> w.writeVarint(18)
+            is DeviceListResp -> {
+                w.writeVarint(19)
+                w.writeVarint(devices.size.toLong())
+                devices.forEach { d ->
+                    w.writeFixedBytes(d.deviceId, 16)
+                    w.writeString(d.name)
+                    w.writeString(d.deviceType)
+                    w.writeString(d.os)
+                    w.writeVarint(d.joinedUnix)
+                }
+            }
+            is ProbeReq -> {
+                w.writeVarint(20)
+                if (target == null) w.writeByte(0) else { w.writeByte(1); w.writeFixedBytes(target, 16) }
+            }
+            is ProbeResult -> {
+                w.writeVarint(21)
+                w.writeVarint(results.size.toLong())
+                results.forEach { r ->
+                    w.writeFixedBytes(r.deviceId, 16)
+                    w.writeBool(r.responded)
+                    w.writeVarint(r.unixMs)
+                }
+            }
+            is ProbeNotice -> {
+                w.writeVarint(22)
+                w.writeFixedBytes(requester, 16)
+                w.writeString(requesterName)
+            }
+            is DirectStart -> {
+                w.writeVarint(23)
+                w.writeFixedBytes(id, 16)
+                w.writeFixedBytes(from, 16)
+                w.writeFixedBytes(target, 16)
+                w.writeFixedBytes(prefix, PREFIX_SIZE)
+            }
+            is DirectReject -> {
+                w.writeVarint(24)
+                w.writeFixedBytes(id, 16)
+                w.writeString(reason)
+            }
         }
         return w.toByteArray()
     }
@@ -151,11 +214,39 @@ sealed class Frame {
                 15 -> CircleControl(r.readString(), r.readVarint().toInt(), r.readString(), r.readString())
                 16 -> CircleStatus(r.readVarint())
                 14 -> ClipDecision(r.readFixedBytes(16), r.readBool())
+                17 -> DeviceInfo(r.readString(), r.readString())
+                18 -> DeviceListReq
+                19 -> {
+                    val n = r.readVarint().toInt()
+                    DeviceListResp(List(n) { DeviceEntry(r.readFixedBytes(16), r.readString(), r.readString(), r.readString(), r.readVarint()) })
+                }
+                20 -> ProbeReq(if (r.readByte() == 0) null else r.readFixedBytes(16))
+                21 -> {
+                    val n = r.readVarint().toInt()
+                    ProbeResult(List(n) { ProbeEntry(r.readFixedBytes(16), r.readBool(), r.readVarint()) })
+                }
+                22 -> ProbeNotice(r.readFixedBytes(16), r.readString())
+                23 -> DirectStart(r.readFixedBytes(16), r.readFixedBytes(16), r.readFixedBytes(16), r.readFixedBytes(PREFIX_SIZE))
+                24 -> DirectReject(r.readFixedBytes(16), r.readString())
                 else -> throw IllegalArgumentException("Unknown Frame tag: $tag")
             }
         }
     }
 }
+
+data class DeviceEntry(
+    val deviceId: ByteArray,
+    val name: String,
+    val deviceType: String,
+    val os: String,
+    val joinedUnix: Long,
+)
+
+data class ProbeEntry(
+    val deviceId: ByteArray,
+    val responded: Boolean,
+    val unixMs: Long,
+)
 
 data class Representation(
     val mime: String,

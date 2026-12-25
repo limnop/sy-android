@@ -232,6 +232,7 @@ class IncomingAccumulator(
     private val dec: StreamDecryptor,
     private val spoolDir: File,
     private val maxItemBytes: Long,
+    val direct: Boolean = false,
 ) {
     var meta: ClipMeta? = null
         private set

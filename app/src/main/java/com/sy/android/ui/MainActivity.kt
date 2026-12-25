@@ -47,7 +47,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -73,6 +75,46 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.zIndex
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.runtime.mutableLongStateOf
+import com.sy.android.data.EventKind
+import com.sy.android.data.LIVE_WINDOW_MS
+import com.sy.android.proto.hexToBytes
+import com.sy.android.proto.toHex
+import kotlinx.coroutines.delay
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import com.sy.android.clipboard.ShizukuClipboardBackend
@@ -162,6 +204,12 @@ private fun SyMainApp(config: SyConfig, historyDb: HistoryDb) {
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
+                    icon = { Icon(Icons.Default.Devices, contentDescription = null) },
+                    label = { Text("设备") },
+                )
+                NavigationBarItem(
+                    selected = tab == 3,
+                    onClick = { tab = 3 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = null) },
                     label = { Text("设置") },
                 )
@@ -182,7 +230,8 @@ private fun SyMainApp(config: SyConfig, historyDb: HistoryDb) {
                     onPairedChanged = { isPaired = it },
                 )
                 1 -> HistoryTab(historyDb = historyDb, historyVersion = serviceState.historyVersion)
-                2 -> SettingsTab(config = config, serviceRunning = serviceState.running)
+                2 -> DevicesTab(config = config, serviceState = serviceState)
+                3 -> SettingsTab(config = config, serviceRunning = serviceState.running)
             }
         }
     }
@@ -677,6 +726,208 @@ private fun HistoryTab(historyDb: HistoryDb, historyVersion: Long) {
     }
 }
 
+private fun fmtJoined(unixSec: Long): String =
+    if (unixSec <= 0) "未知"
+    else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(unixSec * 1000))
+
+/**
+ * Star topology of the circle's devices. No live online state: a node's status
+ * reflects only the latest probe event this device witnessed. Tap a node for a
+ * detail bubble; double-tap to probe it; the red button probes everyone.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
+    val probeState by SyncForegroundService.probeState.collectAsState()
+    val selfId = remember { config.deviceIdBytes().toHex() }
+    val server = remember { config.server }
+    val sessionStart = remember { SyncForegroundService.processStartMs }
+    val density = LocalDensity.current
+
+    var selectedId by remember { mutableStateOf<String?>(null) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var animStartMs by remember { mutableStateOf<Long?>(null) }
+    var animOutgoing by remember { mutableStateOf(false) }
+    var lastSelfResponse by remember {
+        mutableLongStateOf(probeState.events[selfId]?.takeIf { it.kind == EventKind.RESPONSE }?.unixMs ?: 0L)
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) { nowMs = System.currentTimeMillis(); delay(200) }
+    }
+    LaunchedEffect(probeState) {
+        val r = probeState.events[selfId]?.takeIf { it.kind == EventKind.RESPONSE }?.unixMs ?: 0L
+        if (r > lastSelfResponse) {
+            animStartMs = System.currentTimeMillis(); animOutgoing = false; lastSelfResponse = r
+        }
+    }
+    LaunchedEffect(Unit) { SyncForegroundService.refreshDevices() }
+
+    val pulseTransition = rememberInfiniteTransition(label = "pulse")
+    val pulse by pulseTransition.animateFloat(
+        initialValue = 0.6f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(600, easing = LinearEasing), RepeatMode.Reverse),
+        label = "pulse",
+    )
+
+    fun doProbe(target: ByteArray?) {
+        SyncForegroundService.requestProbe(target)
+        animStartMs = System.currentTimeMillis(); animOutgoing = true
+    }
+    fun animating(id: String): Boolean {
+        val start = animStartMs ?: return false
+        if (nowMs - start >= 5000) return false
+        if (id == selfId && animOutgoing) return true
+        val ev = probeState.events[id] ?: return false
+        return ev.unixMs >= start
+    }
+    fun status(id: String): Pair<String, Color> {
+        val ev = probeState.events[id]
+        return when {
+            ev == null -> "· 未响应" to Color(0xFF757575)
+            ev.kind == EventKind.REQUEST && ev.ok -> "↗ 请求成功" to Color(0xFFD32F2F)
+            ev.kind == EventKind.REQUEST -> "× 请求失败" to Color(0xFFD32F2F)
+            ev.kind == EventKind.RESPONSE && ev.ok && ev.unixMs >= sessionStart && nowMs - ev.unixMs <= LIVE_WINDOW_MS ->
+                "↙ 响应成功" to Color(0xFF00C853)
+            ev.kind == EventKind.RESPONSE && ev.ok -> "↙ 响应成功" to Color(0xFF757575)
+            else -> "· 未响应" to Color(0xFF757575)
+        }
+    }
+
+    var uploadTarget by remember { mutableStateOf<String?>(null) }
+    val uploadPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        val t = uploadTarget
+        if (t != null && uris.isNotEmpty()) {
+            SyncForegroundService.requestUpload(t.hexToBytes(), uris)
+        }
+        uploadTarget = null
+    }
+    val upload by SyncForegroundService.uploadState.collectAsState()
+
+    val devices = probeState.devices
+    Column(Modifier.fillMaxSize()) {
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val wPx = with(density) { maxWidth.toPx() }
+            val hPx = with(density) { maxHeight.toPx() }
+            val cx = wPx / 2; val cy = hPx / 2
+            val n = devices.size.coerceAtLeast(1)
+            val rx = wPx / 2 - with(density) { 48.dp.toPx() }
+            val ry = hPx / 2 - with(density) { 40.dp.toPx() }
+            val positions = devices.mapIndexed { i, _ ->
+                val angle = -PI / 2 + 2 * PI * i / n
+                Offset(cx + rx * cos(angle).toFloat(), cy + ry * sin(angle).toFloat())
+            }
+            Canvas(Modifier.fillMaxSize()) {
+                positions.forEach { p ->
+                    drawLine(
+                        Color(0xFFBDBDBD), Offset(cx, cy), p,
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f)),
+                    )
+                }
+            }
+            Column(
+                Modifier
+                    .offset { IntOffset((cx - with(density) { 40.dp.toPx() }).toInt(), (cy - with(density) { 24.dp.toPx() }).toInt()) }
+                    .width(80.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Icon(Icons.Default.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text("服务器", fontSize = 12.sp)
+                Text(server, fontSize = 9.sp, color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            devices.forEachIndexed { i, dev ->
+                val p = positions[i]
+                val (label, color) = status(dev.deviceId)
+                val anim = animating(dev.deviceId)
+                val isSel = selectedId == dev.deviceId
+                val isSelf = dev.deviceId == selfId
+                val scale = if (anim) pulse else 1f
+                Column(
+                    Modifier
+                        .offset { IntOffset((p.x - with(density) { 44.dp.toPx() }).toInt(), (p.y - with(density) { 30.dp.toPx() }).toInt()) }
+                        .width(88.dp)
+                        .graphicsLayer { scaleX = scale; scaleY = scale }
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSel) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent)
+                        .combinedClickable(
+                            onClick = { selectedId = dev.deviceId },
+                            onDoubleClick = { if (!isSelf) doProbe(dev.deviceId.hexToBytes()) },
+                        )
+                        .padding(4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        if (dev.deviceType == "phone") Icons.Default.Smartphone else Icons.Default.Computer,
+                        contentDescription = null, tint = color, modifier = Modifier.size(24.dp),
+                    )
+                    Text(dev.name + if (isSelf) "·本机" else "", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(label, fontSize = 9.sp, color = color, maxLines = 1)
+                }
+            }
+            val selIdx = devices.indexOfFirst { it.deviceId == selectedId }
+            if (selIdx >= 0) {
+                val dev = devices[selIdx]
+                val p = positions[selIdx]
+                val (label, color) = status(dev.deviceId)
+                val bx = with(density) { (p.x + 20.dp.toPx()).toDp() }.coerceAtMost(maxWidth - 184.dp).coerceAtLeast(0.dp)
+                val by = with(density) { (p.y - 10.dp.toPx()).toDp() }.coerceIn(0.dp, (maxHeight - 170.dp).coerceAtLeast(0.dp))
+                Card(
+                    Modifier.offset(x = bx, y = by).width(184.dp).zIndex(10f),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
+                ) {
+                    Column(Modifier.padding(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(dev.name, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            IconButton(onClick = { selectedId = null }, modifier = Modifier.size(20.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "关闭", modifier = Modifier.size(14.dp))
+                            }
+                        }
+                        Text("类型: ${if (dev.deviceType == "phone") "手机" else if (dev.deviceType == "computer") "电脑" else "未知"}", fontSize = 11.sp)
+                        Text("系统: ${dev.os.ifBlank { "未知" }}", fontSize = 11.sp)
+                        Text("加入: ${fmtJoined(dev.joinedUnix)}", fontSize = 11.sp)
+                        Text("状态: $label", fontSize = 11.sp, color = color)
+                        val ev = probeState.events[dev.deviceId]
+                        Text("上次事件: ${ev?.let { fmtJoined(it.unixMs / 1000) } ?: "从未"}", fontSize = 10.sp, color = Color.Gray)
+                        if (dev.deviceId != selfId) {
+                            Button(onClick = { doProbe(dev.deviceId.hexToBytes()) }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                                Text("请求响应", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { uploadTarget = dev.deviceId; uploadPicker.launch(arrayOf("*/*")) },
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            ) { Text("上传文件", fontSize = 12.sp) }
+                        }
+                    }
+                }
+            }
+        }
+        Button(
+            onClick = { doProbe(null) },
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
+        ) { Text("请求全体设备响应") }
+        Text(
+            "注意: 请求会向请求方暴露各设备连接状态",
+            fontSize = 10.sp, color = Color.Gray, modifier = Modifier.padding(bottom = 4.dp),
+        )
+        when (upload.phase) {
+            "active" -> {
+                val pct = if (upload.total > 0) (upload.sent * 100 / upload.total).toInt() else 0
+                Text("上传中 ${upload.name}: $pct% (${fmtBytes(upload.sent)}/${fmtBytes(upload.total)})", fontSize = 11.sp)
+                LinearProgressIndicator(
+                    progress = { upload.sent.toFloat() / upload.total.coerceAtLeast(1).toFloat() },
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                )
+            }
+            "error" -> Text("上传失败: ${upload.error}", fontSize = 11.sp, color = Color(0xFFD32F2F))
+            "done" -> Text("已上传 ${upload.name}", fontSize = 11.sp, color = Color(0xFF00C853))
+        }
+    }
+}
+
 @Composable
 private fun SettingsTab(config: SyConfig, serviceRunning: Boolean) {
     val context = LocalContext.current
@@ -686,6 +937,8 @@ private fun SettingsTab(config: SyConfig, serviceRunning: Boolean) {
     var backendPref by remember { mutableStateOf(config.backendPreference) }
     var ignoreSensitive by remember { mutableStateOf(config.ignoreSensitive) }
     var autoStart by remember { mutableStateOf(config.autoStart) }
+    var maxItemMib by remember { mutableStateOf((config.maxItemBytes / (1024 * 1024)).toString()) }
+    var directMib by remember { mutableStateOf((config.directUploadMaxBytes / (1024 * 1024)).toString()) }
 
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -750,6 +1003,39 @@ private fun SettingsTab(config: SyConfig, serviceRunning: Boolean) {
                 Text("恢复默认")
             }
         }
+
+        HorizontalDivider()
+        Text("同步大小限制", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(
+            value = maxItemMib,
+            onValueChange = {
+                maxItemMib = it
+                it.trim().toLongOrNull()?.let { mib -> config.maxItemBytes = mib * 1024 * 1024 }
+            },
+            label = { Text("自动下载单条上限 (MiB)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            "自动同步时，超过此大小的内容不接收",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedTextField(
+            value = directMib,
+            onValueChange = {
+                directMib = it
+                it.trim().toLongOrNull()?.let { mib -> config.directUploadMaxBytes = mib * 1024 * 1024 }
+            },
+            label = { Text("定向上传上限 (MiB，0 = 无限)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            "在设备页选中设备上传文件，绕过自动下载上限、流式传输",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
         HorizontalDivider()
         Text("剪贴板读取后端", style = MaterialTheme.typography.titleMedium)

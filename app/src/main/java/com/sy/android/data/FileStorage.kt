@@ -116,6 +116,7 @@ class FileStorage(
         mime: String,
         originalFileName: String?,
         openInput: () -> InputStream,
+        subDir: String? = null,
     ): SavedFileResult {
         val ext = FileNaming.extractExtension(originalFileName, mime)
         val cleanMime = mime.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
@@ -127,13 +128,13 @@ class FileStorage(
         val treeUri = config.storageTreeUri
         if (treeUri != null) {
             val saved = runCatching {
-                saveToSafTree(treeUri, createdMs, source, ext, cleanMime, named, openInput) { incoming }
+                saveToSafTree(treeUri, createdMs, source, ext, cleanMime, named, openInput, subDir) { incoming }
             }.getOrNull()
             if (saved != null) return saved
         }
 
         // 2. Default: create/use Download/SyClip via MediaStore.Downloads
-        return saveToDownloadsDefault(createdMs, source, ext, cleanMime, named, openInput) { incoming }
+        return saveToDownloadsDefault(createdMs, source, ext, cleanMime, named, openInput, subDir) { incoming }
     }
 
     /** SHA-256 plus byte count of the incoming payload, in one pass. */
@@ -164,10 +165,14 @@ class FileStorage(
         mime: String,
         originalFileName: String?,
         openInput: () -> InputStream,
+        subDir: String?,
         incoming: () -> Pair<Long, String>,
     ): SavedFileResult? {
-        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return null
-        if (!root.canWrite()) return null
+        val root0 = DocumentFile.fromTreeUri(context, treeUri) ?: return null
+        if (!root0.canWrite()) return null
+        val root = if (subDir != null) {
+            (root0.findFile(subDir)?.takeIf { it.isDirectory } ?: root0.createDirectory(subDir)) ?: return null
+        } else root0
 
         fun nameFor(seq: Int) =
             if (originalFileName != null) FileNaming.buildNamedFileName(originalFileName, seq)
@@ -208,9 +213,10 @@ class FileStorage(
         mime: String,
         originalFileName: String?,
         openInput: () -> InputStream,
+        subDir: String?,
         incoming: () -> Pair<Long, String>,
     ): SavedFileResult {
-        val relPath = "${Environment.DIRECTORY_DOWNLOADS}/SyClip"
+        val relPath = "${Environment.DIRECTORY_DOWNLOADS}/SyClip" + (subDir?.let { "/$it" } ?: "")
         val resolver = context.contentResolver
 
         var fileName = FileNaming.buildFileName(createdMs, source, ext, 1)

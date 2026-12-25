@@ -68,6 +68,11 @@ class SyConfig(private val context: Context) {
         get() = prefs.getLong("max_item_bytes", 20L * 1024 * 1024)
         set(value) = prefs.edit().putLong("max_item_bytes", value).apply()
 
+    /** Cap for targeted (direct) uploads; 0 = unlimited. Bypasses maxItemBytes. */
+    var directUploadMaxBytes: Long
+        get() = prefs.getLong("direct_upload_max_bytes", 2L * 1024 * 1024 * 1024)
+        set(value) = prefs.edit().putLong("direct_upload_max_bytes", value).apply()
+
     /** Custom SAF tree URI chosen via ACTION_OPEN_DOCUMENT_TREE; null means default Download/SyClip. */
     var storageTreeUri: Uri?
         get() = prefs.getString("storage_tree_uri", null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
