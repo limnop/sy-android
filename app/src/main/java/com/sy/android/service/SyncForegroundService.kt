@@ -16,9 +16,16 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
+import java.util.concurrent.CopyOnWriteArraySet
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.sy.android.R
@@ -104,13 +111,59 @@ class SyncForegroundService : Service() {
 
     private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
         Log.i(TAG, "Shizuku binder received; refreshing clipboard backend")
-        refreshClipboardBackend()
+        if (_state.value.running) {
+            refreshClipboardBackend()
+        }
+    }
+
+    private val ipcClients = CopyOnWriteArraySet<Messenger>()
+    private val ipcMessenger by lazy {
+        Messenger(object : Handler(Looper.getMainLooper()) {
+            override fun handleMessage(msg: Message) {
+                when (msg.what) {
+                    SyncIpc.MSG_REGISTER -> {
+                        val reply = msg.replyTo ?: return
+                        ipcClients.add(reply)
+                        sendToClient(reply, SyncIpc.MSG_STATE, SyncIpc.stateToBundle(_state.value, processStartMs))
+                        sendToClient(reply, SyncIpc.MSG_PROBE, Bundle().apply { putString("json", _probeState.value.toJsonString()) })
+                        sendToClient(reply, SyncIpc.MSG_UPLOAD, SyncIpc.uploadToBundle(_uploadState.value))
+                    }
+                    SyncIpc.MSG_UNREGISTER -> {
+                        msg.replyTo?.let { ipcClients.remove(it) }
+                    }
+                    SyncIpc.MSG_REQUEST_PROBE -> {
+                        val target = msg.data?.getByteArray("target")
+                        handleProbeRequest(target)
+                    }
+                    SyncIpc.MSG_REFRESH_DEVICES -> {
+                        refreshDevices()
+                    }
+                }
+            }
+        })
+    }
+
+    private fun sendToClient(client: Messenger, what: Int, data: Bundle) {
+        val m = Message.obtain(null, what).apply { this.data = data }
+        try {
+            client.send(m)
+        } catch (_: Exception) {
+            ipcClients.remove(client)
+        }
+    }
+
+    private fun broadcastIpc(what: Int, buildData: () -> Bundle) {
+        if (ipcClients.isEmpty()) return
+        val data = buildData()
+        for (client in ipcClients) {
+            sendToClient(client, what, Bundle(data))
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
         config = SyConfig(this)
-        historyDb = HistoryDb(this)
+        historyDb = HistoryDb.get(this)
         storage = FileStorage(this, config)
         clipboardHub = ClipboardHub(this, config)
         appContext = applicationContext
@@ -121,9 +174,18 @@ class SyncForegroundService : Service() {
         registerNetworkCallback()
     }
 
+    private fun stopSync() {
+        clipboardHub.stop()
+        syncJob?.cancel()
+        syncJob = null
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        updateState { copy(running = false, connected = false, paused = false, backendName = "未启动", statusText = "已停止") }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stopSync()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -143,8 +205,24 @@ class SyncForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_RELOAD_BACKEND -> {
-                refreshClipboardBackend()
+                if (_state.value.running) {
+                    refreshClipboardBackend()
+                }
                 return START_STICKY
+            }
+            ACTION_DIRECT_UPLOAD -> {
+                val target = intent.getByteArrayExtra(EXTRA_TARGET)
+                val uris = ArrayList<Uri>()
+                val clip = intent.clipData
+                if (clip != null) {
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                    }
+                }
+                if (target != null && uris.isNotEmpty()) {
+                    handleUploadRequest(target, uris)
+                }
+                if (_state.value.running) return START_STICKY
             }
             ACTION_PUSH_URI -> {
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -308,7 +386,7 @@ class SyncForegroundService : Service() {
                         }
                         is Frame.DirectReject -> {
                             uploadCancel.set(true)
-                            _uploadState.value = _uploadState.value.copy(phase = "error", error = f.reason)
+                            setUploadState(_uploadState.value.copy(phase = "error", error = f.reason))
                         }
                         Frame.Ping -> {
                             webSocket.send(Frame.Pong.encode().toByteString())
@@ -407,11 +485,17 @@ class SyncForegroundService : Service() {
             inflight.clear()
             ws.cancel()
             bundle.client.dispatcher.executorService.shutdown()
+            bundle.client.connectionPool.evictAll()
         }
     }
 
+    private fun setUploadState(next: UploadState) {
+        _uploadState.value = next
+        broadcastIpc(SyncIpc.MSG_UPLOAD) { SyncIpc.uploadToBundle(next) }
+    }
+
     private fun setUploadError(msg: String) {
-        _uploadState.value = _uploadState.value.copy(phase = "error", error = msg)
+        setUploadState(_uploadState.value.copy(phase = "error", error = msg))
     }
 
     private fun queryNameSize(uri: Uri): Pair<String, Long>? = runCatching {
@@ -438,7 +522,7 @@ class SyncForegroundService : Service() {
             val total = files.sumOf { it.third }
             val id = SyCrypto.randomBytes(16)
             val nameSummary = if (files.size == 1) files[0].second else "${files[0].second} (+${files.size - 1} 个文件)"
-            _uploadState.value = UploadState("active", target.toHex(), nameSummary, total, 0, "")
+            setUploadState(UploadState("active", target.toHex(), nameSummary, total, 0, ""))
             val enc = StreamEncryptor.create(keys.encKey, id)
             if (!ws.send(Frame.DirectStart(id, devId, target, enc.prefix).encode().toByteString())) { setUploadError("发送失败"); return }
             val meta = ClipMeta(
@@ -450,6 +534,8 @@ class SyncForegroundService : Service() {
             val metaLast = remaining == 0L
             ws.send(Frame.ClipChunk(id, metaLast, enc.seal(meta.encode(), metaLast)).encode().toByteString())
             val buf = ByteArray(CHUNK_SIZE)
+            var sentBytes = 0L
+            var lastEmitMs = SystemClock.elapsedRealtime()
             for ((uri, _, size) in files) {
                 val input = contentResolver.openInputStream(uri) ?: continue
                 input.use {
@@ -464,7 +550,7 @@ class SyncForegroundService : Service() {
                             filled += n
                         }
                         if (filled == 0) break
-                        left -= filled; remaining -= filled
+                        left -= filled; remaining -= filled; sentBytes += filled
                         val last = remaining == 0L
                         val chunk = if (filled == buf.size) buf else buf.copyOf(filled)
                         val ct = enc.seal(chunk, last)
@@ -473,11 +559,15 @@ class SyncForegroundService : Service() {
                             if (uploadCancel.get()) { ws.send(Frame.ClipAbort(id).encode().toByteString()); setUploadError("上传已取消"); return }
                         }
                         if (!ws.send(Frame.ClipChunk(id, last, ct).encode().toByteString())) { setUploadError("连接中断"); return }
-                        _uploadState.value = _uploadState.value.copy(sent = _uploadState.value.sent + filled)
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        if (last || nowElapsed - lastEmitMs >= 150L) {
+                            lastEmitMs = nowElapsed
+                            setUploadState(_uploadState.value.copy(sent = sentBytes))
+                        }
                     }
                 }
             }
-            _uploadState.value = _uploadState.value.copy(phase = "done", sent = total)
+            setUploadState(_uploadState.value.copy(phase = "done", sent = total))
             val targetName = _probeState.value.devices.firstOrNull { it.deviceId == target.toHex() }?.name
                 ?: target.toHex().take(8)
             val preview = "→ $targetName: $nameSummary"
@@ -547,10 +637,7 @@ class SyncForegroundService : Service() {
 
     private fun reuse(digest: String, size: Long, mime: String, file: Boolean, time: Long,
                       restore: Boolean = true, requireSavedFile: Boolean = false): Boolean {
-        for (row in historyDb.list(-1)) {
-            if (requireSavedFile && row.localDisplayPath == null) continue
-            if (row.totalBytes != size || (row.kind == "file") != file ||
-                (!file && row.primaryMime != mime)) continue
+        for (row in historyDb.findReuseCandidates(size, file, mime, requireSavedFile)) {
             val data = runCatching {
                 if (row.localUri != null) {
                     val uri = Uri.parse(row.localUri)
@@ -675,6 +762,7 @@ class SyncForegroundService : Service() {
         val next = _probeState.value.transform()
         _probeState.value = next
         next.persist(this)
+        broadcastIpc(SyncIpc.MSG_PROBE) { Bundle().apply { putString("json", next.toJsonString()) } }
     }
 
     private fun updateState(transform: SyncServiceState.() -> SyncServiceState) {
@@ -684,6 +772,7 @@ class SyncForegroundService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIF_ID, buildNotification(next))
         }
+        broadcastIpc(SyncIpc.MSG_STATE) { SyncIpc.stateToBundle(next, processStartMs) }
     }
 
     private fun createNotificationChannel() {
@@ -744,14 +833,30 @@ class SyncForegroundService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             runCatching { cm.unregisterNetworkCallback(cb) }
         }
-        clipboardHub.stop()
-        syncJob?.cancel()
+        stopSync()
+        ipcClients.clear()
         scope.cancel()
-        updateState { copy(running = false, connected = false, statusText = "已停止") }
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder = ipcMessenger.binder
+
+    private fun handleProbeRequest(target: ByteArray?) {
+        if (_state.value.connected) {
+            ctrlChannel.trySend(Frame.ProbeReq(target))
+        } else {
+            val now = System.currentTimeMillis()
+            updateProbeState { record(selfIdHex, EventKind.REQUEST, now, false) }
+        }
+    }
+
+    private fun handleUploadRequest(target: ByteArray, uris: List<Uri>) {
+        if (_state.value.connected) {
+            uploadChannel.trySend(UploadRequest(target, uris))
+        } else {
+            setUploadState(UploadState("error", target.toHex(), "", 0, 0, "未连接服务器"))
+        }
+    }
 
     companion object {
         const val ACTION_START = "com.sy.android.ACTION_START"
@@ -760,8 +865,10 @@ class SyncForegroundService : Service() {
         const val ACTION_UPLOAD_NOW = "com.sy.android.ACTION_UPLOAD_NOW"
         const val ACTION_RELOAD_BACKEND = "com.sy.android.ACTION_RELOAD_BACKEND"
         const val ACTION_PUSH_URI = "com.sy.android.ACTION_PUSH_URI"
+        const val ACTION_DIRECT_UPLOAD = "com.sy.android.ACTION_DIRECT_UPLOAD"
         const val EXTRA_URI = "extra_uri"
         const val EXTRA_TEXT = "extra_text"
+        const val EXTRA_TARGET = "extra_target"
 
         private val _state = MutableStateFlow(SyncServiceState())
         val state: StateFlow<SyncServiceState> = _state.asStateFlow()

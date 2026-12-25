@@ -2,6 +2,7 @@ package com.sy.android.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
@@ -29,7 +30,18 @@ data class HistoryRecord(
     val inlineText: String?,
 )
 
-class HistoryDb(context: Context) : SQLiteOpenHelper(context, "history.db", null, 1) {
+class HistoryDb private constructor(context: Context) :
+    SQLiteOpenHelper(context.applicationContext, "history.db", null, 1) {
+
+    init {
+        setWriteAheadLoggingEnabled(true)
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.rawQuery("PRAGMA busy_timeout = 5000", null).close()
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -83,46 +95,107 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(context, "history.db", null
         }
     }
 
-    fun list(limit: Int = 100): List<HistoryRecord> {
+    /**
+     * Lightweight list for UI display: omits potentially large `inline_text` (up to 64 KiB/row).
+     * Call [getInlineText] on demand when copying a text item.
+     */
+    fun listMetadata(limit: Int = 100): List<HistoryRecord> {
         val out = ArrayList<HistoryRecord>()
         readableDatabase.rawQuery(
             """
             SELECT id, created_ms, direction, source, kind, primary_mime, preview,
-                   total_bytes, sha256, local_uri, local_display_path, inline_text
+                   total_bytes, sha256, local_uri, local_display_path
             FROM items ORDER BY created_ms DESC LIMIT ?
             """.trimIndent(),
             arrayOf(limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(
-                    HistoryRecord(
-                        id = c.getString(0),
-                        createdMs = c.getLong(1),
-                        direction = Direction.from(c.getString(2)),
-                        source = c.getString(3),
-                        kind = c.getString(4),
-                        primaryMime = c.getString(5),
-                        preview = c.getString(6),
-                        totalBytes = c.getLong(7),
-                        sha256 = c.getString(8),
-                        localUri = c.getString(9),
-                        localDisplayPath = c.getString(10),
-                        inlineText = c.getString(11),
-                    )
-                )
+                out.add(readRecord(c, includeInlineText = false))
             }
         }
         return out
     }
 
+    fun getInlineText(id: String): String? {
+        readableDatabase.rawQuery(
+            "SELECT inline_text FROM items WHERE id = ? LIMIT 1",
+            arrayOf(id)
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0) else null
+        }
+    }
+
+    /**
+     * SQL-filtered lookup for deduplication/reuse, avoiding loading all 500 rows
+     * and megabytes of `inline_text` on every clipboard event.
+     */
+    fun findReuseCandidates(
+        totalBytes: Long,
+        isFile: Boolean,
+        primaryMime: String,
+        requireSavedFile: Boolean,
+    ): List<HistoryRecord> {
+        val where = StringBuilder("total_bytes = ?")
+        val args = ArrayList<String>(4)
+        args.add(totalBytes.toString())
+        if (isFile) {
+            where.append(" AND kind = 'file'")
+        } else {
+            where.append(" AND kind != 'file' AND primary_mime = ?")
+            args.add(primaryMime)
+        }
+        if (requireSavedFile) {
+            where.append(" AND local_display_path IS NOT NULL")
+        }
+        val out = ArrayList<HistoryRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, created_ms, direction, source, kind, primary_mime, preview,
+                   total_bytes, sha256, local_uri, local_display_path, inline_text
+            FROM items WHERE $where ORDER BY created_ms DESC
+            """.trimIndent(),
+            args.toTypedArray()
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(readRecord(c, includeInlineText = true))
+            }
+        }
+        return out
+    }
+
+    private fun readRecord(c: Cursor, includeInlineText: Boolean): HistoryRecord = HistoryRecord(
+        id = c.getString(0),
+        createdMs = c.getLong(1),
+        direction = Direction.from(c.getString(2)),
+        source = c.getString(3),
+        kind = c.getString(4),
+        primaryMime = c.getString(5),
+        preview = c.getString(6),
+        totalBytes = c.getLong(7),
+        sha256 = c.getString(8),
+        localUri = c.getString(9),
+        localDisplayPath = c.getString(10),
+        inlineText = if (includeInlineText) c.getString(11) else null,
+    )
+
     fun promote(id: String, time: Long) {
         writableDatabase.execSQL(
             "UPDATE items SET created_ms=max(?,(SELECT max(created_ms)+1 FROM items)) WHERE id=?",
-            arrayOf(time, id)
+            arrayOf<Any>(time, id)
         )
     }
 
     fun delete(id: String) {
         writableDatabase.delete("items", "id = ?", arrayOf(id))
+    }
+
+    companion object {
+        @Volatile
+        private var instance: HistoryDb? = null
+
+        fun get(context: Context): HistoryDb =
+            instance ?: synchronized(this) {
+                instance ?: HistoryDb(context.applicationContext).also { instance = it }
+            }
     }
 }

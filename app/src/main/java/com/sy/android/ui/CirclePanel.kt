@@ -5,6 +5,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.sy.android.data.SyConfig
 import com.sy.android.net.SyncPairing
 import kotlinx.coroutines.launch
@@ -42,11 +45,15 @@ internal fun CirclePanel(config: SyConfig, server: String, pin: String, username
                 } finally { busy = false }
             }
         }
-        LaunchedEffect(deadline) {
-            while (deadline > 0) {
-                seconds = ((deadline - android.os.SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
-                if (seconds == 0L) { message = "时间已到，请重新查询服务器状态"; break }
-                kotlinx.coroutines.delay(1000)
+        val lifecycleOwner = LocalLifecycleOwner.current
+        LaunchedEffect(deadline, lifecycleOwner) {
+            if (deadline <= 0) return@LaunchedEffect
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (deadline > 0) {
+                    seconds = ((deadline - android.os.SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
+                    if (seconds == 0L) { message = "时间已到，请重新查询服务器状态"; break }
+                    kotlinx.coroutines.delay(1000)
+                }
             }
         }
         LaunchedEffect(Unit) { if (code == null) submit(0) }

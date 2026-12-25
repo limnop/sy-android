@@ -41,6 +41,7 @@ object TofuTls {
 
         val client = OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
+            .connectionPool(okhttp3.ConnectionPool(1, 30, TimeUnit.SECONDS))
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(15, TimeUnit.SECONDS)

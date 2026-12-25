@@ -31,13 +31,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -46,10 +39,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,14 +52,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -94,18 +91,15 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Computer
-import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.mutableLongStateOf
 import com.sy.android.data.EventKind
 import com.sy.android.data.LIVE_WINDOW_MS
 import com.sy.android.proto.hexToBytes
 import com.sy.android.proto.toHex
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -119,6 +113,7 @@ import com.sy.android.data.HistoryRecord
 import com.sy.android.data.SyConfig
 import com.sy.android.net.SyncPairing
 import com.sy.android.service.SyncForegroundService
+import com.sy.android.service.SyncServiceClient
 import com.sy.android.service.SyncServiceState
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -127,10 +122,12 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private lateinit var serviceClient: SyncServiceClient
+
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
         if (grantResult == PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "Shizuku 已授权，切换到无感后台监听", Toast.LENGTH_SHORT).show()
-            if (SyncForegroundService.state.value.running) {
+            if (::serviceClient.isInitialized && serviceClient.state.value.running) {
                 SyncForegroundService.sendAction(this, SyncForegroundService.ACTION_RELOAD_BACKEND)
             }
         }
@@ -139,14 +136,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermListener) }
-        val config = SyConfig(this)
-        val historyDb = HistoryDb(this)
+        val config = SyConfig(applicationContext)
+        val historyDb = HistoryDb.get(applicationContext)
+        serviceClient = SyncServiceClient(applicationContext)
 
         setContent {
             MaterialTheme {
-                SyMainApp(config = config, historyDb = historyDb)
+                SyMainApp(config = config, historyDb = historyDb, serviceClient = serviceClient)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        serviceClient.bind()
+    }
+
+    override fun onStop() {
+        serviceClient.unbind()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -157,9 +165,9 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SyMainApp(config: SyConfig, historyDb: HistoryDb) {
+private fun SyMainApp(config: SyConfig, historyDb: HistoryDb, serviceClient: SyncServiceClient) {
     val context = LocalContext.current
-    val serviceState by SyncForegroundService.state.collectAsState()
+    val serviceState by serviceClient.state.collectAsStateWithLifecycle()
     var tab by remember { mutableIntStateOf(0) }
     var isPaired by remember { mutableStateOf(config.isPaired()) }
 
@@ -186,25 +194,25 @@ private fun SyMainApp(config: SyConfig, historyDb: HistoryDb) {
                 NavigationBarItem(
                     selected = tab == 0,
                     onClick = { tab = 0 },
-                    icon = { Icon(Icons.Default.Sync, contentDescription = null) },
+                    icon = { Icon(SyIcons.Sync, contentDescription = null) },
                     label = { Text("同步") },
                 )
                 NavigationBarItem(
                     selected = tab == 1,
                     onClick = { tab = 1 },
-                    icon = { Icon(Icons.Default.History, contentDescription = null) },
+                    icon = { Icon(SyIcons.History, contentDescription = null) },
                     label = { Text("历史") },
                 )
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
-                    icon = { Icon(Icons.Default.Devices, contentDescription = null) },
+                    icon = { Icon(SyIcons.Devices, contentDescription = null) },
                     label = { Text("设备") },
                 )
                 NavigationBarItem(
                     selected = tab == 3,
                     onClick = { tab = 3 },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                    icon = { Icon(SyIcons.Settings, contentDescription = null) },
                     label = { Text("设置") },
                 )
             }
@@ -224,7 +232,7 @@ private fun SyMainApp(config: SyConfig, historyDb: HistoryDb) {
                     onPairedChanged = { isPaired = it },
                 )
                 1 -> HistoryTab(historyDb = historyDb, historyVersion = serviceState.historyVersion)
-                2 -> DevicesTab(config = config, serviceState = serviceState)
+                2 -> DevicesTab(config = config, serviceClient = serviceClient)
                 3 -> SettingsTab(config = config, serviceRunning = serviceState.running)
             }
         }
@@ -313,7 +321,7 @@ private fun SyncTab(
                 Text("立即上传当前剪贴板")
             }
 
-            ShizukuStatusCard()
+            ShizukuStatusCard(serviceRunning = serviceState.running)
 
             Spacer(Modifier.height(8.dp))
             var showUnpairConfirm by remember { mutableStateOf(false) }
@@ -351,7 +359,7 @@ private fun SyncTab(
 }
 
 @Composable
-private fun ShizukuStatusCard() {
+private fun ShizukuStatusCard(serviceRunning: Boolean) {
     val context = LocalContext.current
     var alive by remember { mutableStateOf(ShizukuClipboardBackend.isBinderAlive()) }
     var granted by remember { mutableStateOf(ShizukuClipboardBackend.isAvailable()) }
@@ -374,7 +382,7 @@ private fun ShizukuStatusCard() {
                 OutlinedButton(onClick = {
                     alive = ShizukuClipboardBackend.isBinderAlive()
                     granted = ShizukuClipboardBackend.isAvailable()
-                    if (granted && SyncForegroundService.state.value.running) {
+                    if (granted && serviceRunning) {
                         SyncForegroundService.sendAction(context, SyncForegroundService.ACTION_RELOAD_BACKEND)
                     }
                 }) { Text("刷新状态") }
@@ -389,10 +397,17 @@ private fun AegisExportCard(config: SyConfig) {
     var enrollment by remember { mutableStateOf(config.pendingOtpauthUri) }
     val uri = enrollment ?: return
     val bitmap = remember(uri) {
-        val matrix = com.google.zxing.qrcode.QRCodeWriter().encode(uri, com.google.zxing.BarcodeFormat.QR_CODE, 720, 720)
-        android.graphics.Bitmap.createBitmap(IntArray(720 * 720) {
-            if (matrix[it % 720, it / 720]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
-        }, 720, 720, android.graphics.Bitmap.Config.ARGB_8888)
+        val sz = 360
+        val matrix = com.google.zxing.qrcode.QRCodeWriter().encode(uri, com.google.zxing.BarcodeFormat.QR_CODE, sz, sz)
+        val bmp = android.graphics.Bitmap.createBitmap(sz, sz, android.graphics.Bitmap.Config.RGB_565)
+        val pixels = IntArray(sz * sz) {
+            if (matrix[it % sz, it / sz]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+        }
+        bmp.setPixels(pixels, 0, sz, 0, 0, sz, sz)
+        bmp
+    }
+    DisposableEffect(bitmap) {
+        onDispose { if (!bitmap.isRecycled) bitmap.recycle() }
     }
     AlertDialog(
         onDismissRequest = {},
@@ -626,13 +641,14 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
 @Composable
 private fun HistoryTab(historyDb: HistoryDb, historyVersion: Long) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var items by remember { mutableStateOf<List<HistoryRecord>>(emptyList()) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var expandedId by remember { mutableStateOf<String?>(null) }
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
     LaunchedEffect(historyVersion, refreshTick) {
-        items = historyDb.list(100)
+        items = withContext(Dispatchers.IO) { historyDb.listMetadata(100) }
     }
 
     if (items.isEmpty()) {
@@ -694,24 +710,28 @@ private fun HistoryTab(historyDb: HistoryDb, historyVersion: Long) {
                         }
                     }
                     IconButton(onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = when {
-                            rec.inlineText != null -> ClipData.newPlainText("sy", rec.inlineText)
-                            rec.localUri != null -> ClipData.newUri(context.contentResolver, rec.preview, Uri.parse(rec.localUri))
-                            else -> null
-                        }
-                        if (clip != null) {
-                            cm.setPrimaryClip(clip)
-                            Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            val clip = when {
+                                rec.localUri != null -> ClipData.newUri(context.contentResolver, rec.preview, Uri.parse(rec.localUri))
+                                else -> withContext(Dispatchers.IO) { historyDb.getInlineText(rec.id) }
+                                    ?.let { ClipData.newPlainText("sy", it) }
+                            }
+                            if (clip != null) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(clip)
+                                Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "复制")
+                        Icon(SyIcons.ContentCopy, contentDescription = "复制")
                     }
                     IconButton(onClick = {
-                        historyDb.delete(rec.id)
-                        refreshTick++
+                        scope.launch {
+                            withContext(Dispatchers.IO) { historyDb.delete(rec.id) }
+                            refreshTick++
+                        }
                     }) {
-                        Icon(Icons.Default.Delete, contentDescription = "删除")
+                        Icon(SyIcons.Delete, contentDescription = "删除")
                     }
                 }
                 if (expanded && rec.localUri != null) HistoryPreview(rec)
@@ -731,44 +751,75 @@ private fun fmtJoined(unixSec: Long): String =
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
-    val probeState by SyncForegroundService.probeState.collectAsState()
+private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val probeState by serviceClient.probeState.collectAsStateWithLifecycle()
+    val sessionStart by serviceClient.serviceStartMs.collectAsStateWithLifecycle()
     val selfId = remember { config.deviceIdBytes().toHex() }
     val server = remember { config.server }
-    val sessionStart = remember { SyncForegroundService.processStartMs }
     val density = LocalDensity.current
 
     var selectedId by remember { mutableStateOf<String?>(null) }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var liveNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var animStartMs by remember { mutableStateOf<Long?>(null) }
     var animOutgoing by remember { mutableStateOf(false) }
+    var animElapsedMs by remember { mutableLongStateOf(-1L) }
     var lastSelfResponse by remember {
         mutableLongStateOf(probeState.events[selfId]?.takeIf { it.kind == EventKind.RESPONSE }?.unixMs ?: 0L)
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            val active = animStartMs?.let { nowMs - it < 5000 } == true
-            delay(if (active) 40 else 200)
+    // Wake up ONLY at the exact next LIVE_WINDOW_MS expiry, and ONLY while visible (STARTED).
+    LaunchedEffect(probeState, sessionStart, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                liveNowMs = now
+                val nextExpiry = probeState.events.values
+                    .asSequence()
+                    .filter { it.kind == EventKind.RESPONSE && it.ok && it.unixMs >= sessionStart }
+                    .map { it.unixMs + LIVE_WINDOW_MS }
+                    .filter { it > now }
+                    .minOrNull() ?: break
+                delay((nextExpiry - now + 50L).coerceAtLeast(50L))
+            }
         }
     }
+
+    // Ripple animation runs ONLY during the 5s window and ONLY while visible (STARTED),
+    // driving Canvas draw-phase updates without recomposing the whole tab.
+    LaunchedEffect(animStartMs, lifecycleOwner) {
+        val start = animStartMs ?: run {
+            animElapsedMs = -1L
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val elapsed = System.currentTimeMillis() - start
+                if (elapsed >= 5000L) {
+                    animElapsedMs = -1L
+                    break
+                }
+                animElapsedMs = elapsed
+                withFrameMillis { }
+            }
+        }
+        animElapsedMs = -1L
+    }
+
     LaunchedEffect(probeState) {
         val r = probeState.events[selfId]?.takeIf { it.kind == EventKind.RESPONSE }?.unixMs ?: 0L
         if (r > lastSelfResponse) {
             animStartMs = System.currentTimeMillis(); animOutgoing = false; lastSelfResponse = r
         }
     }
-    LaunchedEffect(Unit) { SyncForegroundService.refreshDevices() }
+    LaunchedEffect(Unit) { serviceClient.refreshDevices() }
 
 
     fun doProbe(target: ByteArray?) {
-        SyncForegroundService.requestProbe(target)
+        serviceClient.requestProbe(target)
         animStartMs = System.currentTimeMillis(); animOutgoing = true
     }
-    fun animating(id: String): Boolean {
-        val start = animStartMs ?: return false
-        if (nowMs - start >= 5000) return false
+    fun animating(id: String, start: Long): Boolean {
         if (id == selfId && animOutgoing) return true
         val ev = probeState.events[id] ?: return false
         return ev.unixMs >= start
@@ -779,7 +830,7 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
             ev == null -> "· 未响应" to Color(0xFF757575)
             ev.kind == EventKind.REQUEST && ev.ok -> "↗ 请求成功" to Color(0xFFD32F2F)
             ev.kind == EventKind.REQUEST -> "× 请求失败" to Color(0xFFD32F2F)
-            ev.kind == EventKind.RESPONSE && ev.ok && ev.unixMs >= sessionStart && nowMs - ev.unixMs <= LIVE_WINDOW_MS ->
+            ev.kind == EventKind.RESPONSE && ev.ok && ev.unixMs >= sessionStart && liveNowMs - ev.unixMs <= LIVE_WINDOW_MS ->
                 "↙ 响应成功" to Color(0xFF00C853)
             ev.kind == EventKind.RESPONSE && ev.ok -> "↙ 响应成功" to Color(0xFF757575)
             else -> "· 未响应" to Color(0xFF757575)
@@ -792,11 +843,11 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
     ) { uris: List<Uri> ->
         val t = uploadTarget
         if (t != null && uris.isNotEmpty()) {
-            SyncForegroundService.requestUpload(t.hexToBytes(), uris)
+            serviceClient.requestUpload(t.hexToBytes(), uris)
         }
         uploadTarget = null
     }
-    val upload by SyncForegroundService.uploadState.collectAsState()
+    val upload by serviceClient.uploadState.collectAsStateWithLifecycle()
 
     val devices = probeState.devices
     Column(Modifier.fillMaxSize()) {
@@ -821,16 +872,17 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
                 }
                 // Expanding ripples around animating nodes (icon stays fixed).
                 val start = animStartMs
-                if (start != null && nowMs - start < 5000) {
+                val elapsed = animElapsedMs
+                if (start != null && elapsed in 0L until 5000L) {
                     val baseR = 20.dp.toPx()
                     val expand = 26.dp.toPx()
                     val cycle = 1100f
                     devices.forEachIndexed { i, dev ->
-                        if (animating(dev.deviceId)) {
+                        if (animating(dev.deviceId, start)) {
                             val p = positions[i]
                             val (_, color) = status(dev.deviceId)
-                            val t1 = ((nowMs - start) % cycle) / cycle
-                            val t2 = ((nowMs - start + cycle / 2) % cycle) / cycle
+                            val t1 = (elapsed % cycle) / cycle
+                            val t2 = ((elapsed + cycle / 2) % cycle) / cycle
                             for (t in listOf(t1, t2)) {
                                 drawCircle(
                                     color = color.copy(alpha = (1f - t) * 0.55f),
@@ -849,7 +901,7 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
                     .width(80.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Icon(Icons.Default.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Icon(SyIcons.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Text("服务器", fontSize = 12.sp)
                 Text(server, fontSize = 9.sp, color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -872,7 +924,7 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Icon(
-                        if (dev.deviceType == "phone") Icons.Default.Smartphone else Icons.Default.Computer,
+                        if (dev.deviceType == "phone") SyIcons.Smartphone else SyIcons.Computer,
                         contentDescription = null, tint = color, modifier = Modifier.size(24.dp),
                     )
                     Text(dev.name + if (isSelf) "·本机" else "", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -894,7 +946,7 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(dev.name, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             IconButton(onClick = { selectedId = null }, modifier = Modifier.size(20.dp)) {
-                                Icon(Icons.Default.Close, contentDescription = "关闭", modifier = Modifier.size(14.dp))
+                                Icon(SyIcons.Close, contentDescription = "关闭", modifier = Modifier.size(14.dp))
                             }
                         }
                         Text("类型: ${if (dev.deviceType == "phone") "手机" else if (dev.deviceType == "computer") "电脑" else "未知"}", fontSize = 11.sp)
@@ -1003,7 +1055,7 @@ private fun SettingsTab(config: SyConfig, serviceRunning: Boolean) {
                 )
                 folderPicker.launch(initial)
             }) {
-                Icon(Icons.Default.FolderOpen, contentDescription = null)
+                Icon(SyIcons.FolderOpen, contentDescription = null)
                 Text(" 选择自定义文件夹")
             }
             OutlinedButton(onClick = {

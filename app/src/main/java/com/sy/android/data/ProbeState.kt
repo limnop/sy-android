@@ -55,36 +55,38 @@ data class ProbeState(
         record(selfId, EventKind.RESPONSE, nowMs, true)
             .record(requesterHex, EventKind.REQUEST, nowMs, true)
 
+    fun toJsonString(): String {
+        val obj = JSONObject()
+        val arr = JSONArray()
+        for (d in devices) {
+            arr.put(JSONObject().apply {
+                put("id", d.deviceId); put("name", d.name)
+                put("type", d.deviceType); put("os", d.os); put("joined", d.joinedUnix)
+            })
+        }
+        obj.put("devices", arr)
+        val ev = JSONObject()
+        for ((id, e) in events) {
+            ev.put(id, JSONObject().apply {
+                put("kind", e.kind.name); put("ms", e.unixMs); put("ok", e.ok)
+            })
+        }
+        obj.put("events", ev)
+        return obj.toString()
+    }
+
     fun persist(context: Context) {
         runCatching {
-            val obj = JSONObject()
-            val arr = JSONArray()
-            for (d in devices) {
-                arr.put(JSONObject().apply {
-                    put("id", d.deviceId); put("name", d.name)
-                    put("type", d.deviceType); put("os", d.os); put("joined", d.joinedUnix)
-                })
-            }
-            obj.put("devices", arr)
-            val ev = JSONObject()
-            for ((id, e) in events) {
-                ev.put(id, JSONObject().apply {
-                    put("kind", e.kind.name); put("ms", e.unixMs); put("ok", e.ok)
-                })
-            }
-            obj.put("events", ev)
             val f = File(context.filesDir, "probe-state.json")
             val tmp = File(context.filesDir, "probe-state.json.tmp")
-            tmp.writeText(obj.toString())
+            tmp.writeText(toJsonString())
             tmp.renameTo(f)
         }
     }
 
     companion object {
-        fun load(context: Context): ProbeState = runCatching {
-            val f = File(context.filesDir, "probe-state.json")
-            if (!f.exists()) return ProbeState()
-            val obj = JSONObject(f.readText())
+        fun fromJsonString(raw: String): ProbeState = runCatching {
+            val obj = JSONObject(raw)
             val devArr = obj.optJSONArray("devices") ?: JSONArray()
             val devices = (0 until devArr.length()).map { i ->
                 val d = devArr.getJSONObject(i)
@@ -101,6 +103,12 @@ data class ProbeState(
                 events[id] = ProbeEvent(kind, e.optLong("ms"), e.optBoolean("ok"))
             }
             ProbeState(devices, events)
+        }.getOrDefault(ProbeState())
+
+        fun load(context: Context): ProbeState = runCatching {
+            val f = File(context.filesDir, "probe-state.json")
+            if (!f.exists()) return ProbeState()
+            fromJsonString(f.readText())
         }.getOrDefault(ProbeState())
     }
 }

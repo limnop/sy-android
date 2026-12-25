@@ -51,19 +51,27 @@ object ClipDataConverter {
                 if (!text.isNullOrEmpty()) {
                     val bytes = text.toByteArray(Charsets.UTF_8)
                     if (bytes.size <= maxItemBytes) {
-                        reps.add(ClipRep("text/plain;charset=utf-8", bytes.size.toLong(), null, ClipPayload.Mem(bytes)))
+                        reps.add(ClipRep("text/plain;charset=utf-8", bytes.size.toLong(), null, payloadForBytes(bytes, spoolDir)))
                     }
                 }
                 val html = item.htmlText
                 if (!html.isNullOrEmpty()) {
                     val bytes = html.toByteArray(Charsets.UTF_8)
                     if (bytes.size <= maxItemBytes) {
-                        reps.add(ClipRep("text/html", bytes.size.toLong(), null, ClipPayload.Mem(bytes)))
+                        reps.add(ClipRep("text/html", bytes.size.toLong(), null, payloadForBytes(bytes, spoolDir)))
                     }
                 }
             }
         }
         return if (reps.isEmpty()) null else ClipItem(reps)
+    }
+
+    private fun payloadForBytes(bytes: ByteArray, spoolDir: File): ClipPayload {
+        if (bytes.size <= INLINE_THRESHOLD) return ClipPayload.Mem(bytes)
+        spoolDir.mkdirs()
+        val tmp = File(spoolDir, "txt-${seq.incrementAndGet()}.tmp")
+        tmp.writeBytes(bytes)
+        return ClipPayload.TempFile(tmp)
     }
 
     fun readUriRep(

@@ -78,7 +78,7 @@ class SyProtoTest {
 
     @Test
     fun cryptoStreamRoundtripAndIntegrity() {
-        val keys = Keys.deriveWith("pw".toByteArray(), "0123456789abcdef".toByteArray(), 256, 1, 1)
+        val keys = Keys(SyCrypto.randomBytes(32), SyCrypto.randomBytes(32))
         assertFalse(keys.authKey.contentEquals(keys.encKey))
         val keys2 = Keys.fromBytes(keys.toBytes())
         assertArrayEquals(keys.toBytes(), keys2.toBytes())

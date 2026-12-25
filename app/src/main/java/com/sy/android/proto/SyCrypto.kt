@@ -8,17 +8,12 @@
 
 package com.sy.android.proto
 
-import org.bouncycastle.crypto.digests.SHA256Digest
-import org.bouncycastle.crypto.generators.Argon2BytesGenerator
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator
-import org.bouncycastle.crypto.macs.HMac
-import org.bouncycastle.crypto.modes.ChaCha20Poly1305
-import org.bouncycastle.crypto.params.AEADParameters
-import org.bouncycastle.crypto.params.Argon2Parameters
-import org.bouncycastle.crypto.params.HKDFParameters
-import org.bouncycastle.crypto.params.KeyParameter
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class Keys(
     val authKey: ByteArray,
@@ -35,42 +30,6 @@ class Keys(
             require(b.size == 64) { "Keys must be 64 bytes" }
             return Keys(b.copyOfRange(0, 32), b.copyOfRange(32, 64))
         }
-
-        fun derive(password: ByteArray, salt: ByteArray): Keys =
-            deriveWith(password, salt, memoryKiB = 64 * 1024, iterations = 3, parallelism = 1)
-
-        internal fun deriveWith(
-            password: ByteArray,
-            salt: ByteArray,
-            memoryKiB: Int,
-            iterations: Int,
-            parallelism: Int,
-        ): Keys {
-            val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
-                .withVersion(Argon2Parameters.ARGON2_VERSION_13)
-                .withSalt(salt)
-                .withMemoryAsKB(memoryKiB)
-                .withIterations(iterations)
-                .withParallelism(parallelism)
-                .build()
-            val gen = Argon2BytesGenerator()
-            gen.init(params)
-            val master = ByteArray(32)
-            gen.generateBytes(password, master)
-
-            val authKey = hkdfExpand(master, "sy-re v1 auth")
-            val encKey = hkdfExpand(master, "sy-re v1 enc")
-            master.fill(0)
-            return Keys(authKey, encKey)
-        }
-
-        private fun hkdfExpand(ikm: ByteArray, info: String): ByteArray {
-            val hkdf = HKDFBytesGenerator(SHA256Digest())
-            hkdf.init(HKDFParameters(ikm, null, info.toByteArray(StandardCharsets.UTF_8)))
-            val out = ByteArray(32)
-            hkdf.generateBytes(out, 0, 32)
-            return out
-        }
     }
 }
 
@@ -80,15 +39,12 @@ object SyCrypto {
     fun randomBytes(n: Int): ByteArray = ByteArray(n).also { rng.nextBytes(it) }
 
     fun authResponse(authKey: ByteArray, serverNonce: ByteArray, deviceId: ByteArray): ByteArray {
-        val hmac = HMac(SHA256Digest())
-        hmac.init(KeyParameter(authKey))
-        val prefix = "sy-re v1 login".toByteArray(StandardCharsets.UTF_8)
-        hmac.update(prefix, 0, prefix.size)
-        hmac.update(serverNonce, 0, serverNonce.size)
-        hmac.update(deviceId, 0, deviceId.size)
-        val out = ByteArray(32)
-        hmac.doFinal(out, 0)
-        return out
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(authKey, "HmacSHA256"))
+        mac.update("sy-re v1 login".toByteArray(StandardCharsets.UTF_8))
+        mac.update(serverNonce)
+        mac.update(deviceId)
+        return mac.doFinal()
     }
 
     fun authResponseV2(
@@ -97,17 +53,13 @@ object SyCrypto {
         deviceId: ByteArray,
         username: String,
     ): ByteArray {
-        val hmac = HMac(SHA256Digest())
-        hmac.init(KeyParameter(deviceToken))
-        val prefix = "sy-re v2 login".toByteArray(StandardCharsets.UTF_8)
-        val userBytes = username.toByteArray(StandardCharsets.UTF_8)
-        hmac.update(prefix, 0, prefix.size)
-        hmac.update(serverNonce, 0, serverNonce.size)
-        hmac.update(deviceId, 0, deviceId.size)
-        hmac.update(userBytes, 0, userBytes.size)
-        val out = ByteArray(32)
-        hmac.doFinal(out, 0)
-        return out
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(deviceToken, "HmacSHA256"))
+        mac.update("sy-re v2 login".toByteArray(StandardCharsets.UTF_8))
+        mac.update(serverNonce)
+        mac.update(deviceId)
+        mac.update(username.toByteArray(StandardCharsets.UTF_8))
+        return mac.doFinal()
     }
 
     internal fun buildNonce24(prefix: ByteArray, counter: Long, last: Boolean): ByteArray {
@@ -176,16 +128,15 @@ object SyCrypto {
         nonce24: ByteArray,
         aad: ByteArray,
         input: ByteArray,
+        cipher: Cipher = Cipher.getInstance("ChaCha20-Poly1305"),
     ): ByteArray {
-        val subkey = hChaCha20(key, nonce24.copyOfRange(0, 16))
+        val subkey = hChaCha20(key, nonce24)
         val ietfNonce = ByteArray(12)
         System.arraycopy(nonce24, 16, ietfNonce, 4, 8)
-        val cipher = ChaCha20Poly1305()
-        cipher.init(encrypt, AEADParameters(KeyParameter(subkey), 128, ietfNonce, aad))
-        val out = ByteArray(cipher.getOutputSize(input.size))
-        var len = cipher.processBytes(input, 0, input.size, out, 0)
-        len += cipher.doFinal(out, len)
-        return if (len == out.size) out else out.copyOf(len)
+        val mode = if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE
+        cipher.init(mode, SecretKeySpec(subkey, "ChaCha20"), IvParameterSpec(ietfNonce))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(input)
     }
 }
 
@@ -194,6 +145,7 @@ class StreamEncryptor private constructor(
     private val aad: ByteArray,
     val prefix: ByteArray,
 ) {
+    private val cipher = Cipher.getInstance("ChaCha20-Poly1305")
     private var counter = 0L
     private var done = false
 
@@ -201,7 +153,7 @@ class StreamEncryptor private constructor(
         check(!done) { "Stream already finished" }
         require(chunk.size <= CHUNK_SIZE) { "Chunk too large: ${chunk.size}" }
         val nonce = SyCrypto.buildNonce24(prefix, counter, last)
-        val ct = SyCrypto.xChaCha20Poly1305(true, encKey, nonce, aad, chunk)
+        val ct = SyCrypto.xChaCha20Poly1305(true, encKey, nonce, aad, chunk, cipher)
         counter++
         if (last) done = true
         return ct
@@ -218,6 +170,7 @@ class StreamDecryptor(
     private val aad: ByteArray,
     private val prefix: ByteArray,
 ) {
+    private val cipher = Cipher.getInstance("ChaCha20-Poly1305")
     private var counter = 0L
     private var done = false
 
@@ -225,7 +178,7 @@ class StreamDecryptor(
         check(!done) { "Stream already finished" }
         require(chunk.size <= CHUNK_SIZE + TAG_SIZE) { "Ciphertext chunk too large: ${chunk.size}" }
         val nonce = SyCrypto.buildNonce24(prefix, counter, last)
-        val pt = SyCrypto.xChaCha20Poly1305(false, encKey, nonce, aad, chunk)
+        val pt = SyCrypto.xChaCha20Poly1305(false, encKey, nonce, aad, chunk, cipher)
         counter++
         if (last) done = true
         return pt
@@ -234,7 +187,17 @@ class StreamDecryptor(
     val isComplete: Boolean get() = done
 }
 
-fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+fun ByteArray.toHex(): String {
+    val out = CharArray(size * 2)
+    for (i in indices) {
+        val v = this[i].toInt() and 0xFF
+        out[i * 2] = HEX_CHARS[v ushr 4]
+        out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+    }
+    return String(out)
+}
 
 fun String.hexToBytes(): ByteArray {
     val clean = trim()

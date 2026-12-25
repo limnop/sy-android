@@ -77,7 +77,11 @@ object SyncPairing {
             }
         })
         try { kotlinx.coroutines.withTimeout(15000) { result.await() } }
-        finally { ws.cancel(); bundle.client.dispatcher.executorService.shutdown() }
+        finally {
+            ws.cancel()
+            bundle.client.dispatcher.executorService.shutdown()
+            bundle.client.connectionPool.evictAll()
+        }
     }
 
     /** Connects to server over TLS without pin to retrieve its certificate SHA-256 fingerprint (TOFU). */
@@ -103,6 +107,7 @@ object SyncPairing {
         } finally {
             ws.cancel()
             bundle.client.dispatcher.executorService.shutdown()
+            bundle.client.connectionPool.evictAll()
         }
     }
 
@@ -165,6 +170,7 @@ object SyncPairing {
         } finally {
             ws.cancel()
             bundle.client.dispatcher.executorService.shutdown()
+            bundle.client.connectionPool.evictAll()
         }
     }
 
@@ -222,6 +228,7 @@ object SyncPairing {
         } finally {
             ws.cancel()
             bundle.client.dispatcher.executorService.shutdown()
+            bundle.client.connectionPool.evictAll()
         }
     }
 }
