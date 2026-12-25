@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -67,6 +68,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -74,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
@@ -851,7 +855,7 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
 
     val devices = probeState.devices
     Column(Modifier.fillMaxSize()) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
             val wPx = with(density) { maxWidth.toPx() }
             val hPx = with(density) { maxHeight.toPx() }
             val cx = wPx / 2; val cy = hPx / 2
@@ -936,13 +940,29 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
                 val dev = devices[selIdx]
                 val p = positions[selIdx]
                 val (label, color) = status(dev.deviceId)
-                val bx = with(density) { (p.x + 20.dp.toPx()).toDp() }.coerceAtMost(maxWidth - 184.dp).coerceAtLeast(0.dp)
-                val by = with(density) { (p.y - 10.dp.toPx()).toDp() }.coerceIn(0.dp, (maxHeight - 170.dp).coerceAtLeast(0.dp))
+                var cardSize by remember(dev.deviceId) { mutableStateOf(IntSize.Zero) }
+                val marginPx = with(density) { 8.dp.toPx() }
+                val gapPx = with(density) { 12.dp.toPx() }
+                val nodeHalfWPx = with(density) { 44.dp.toPx() }
+                val cardW = if (cardSize.width > 0) cardSize.width.toFloat() else with(density) { 184.dp.toPx() }
+                val fallbackHDp = if (dev.deviceId != selfId) 248.dp else 148.dp
+                val cardH = if (cardSize.height > 0) cardSize.height.toFloat() else with(density) { fallbackHDp.toPx() }
+                val maxX = (wPx - cardW - marginPx).coerceAtLeast(marginPx)
+                val maxY = (hPx - cardH - marginPx).coerceAtLeast(marginPx)
+                val preferredX = if (p.x < cx) p.x + nodeHalfWPx + gapPx else p.x - nodeHalfWPx - gapPx - cardW
+                val bxPx = preferredX.coerceIn(marginPx, maxX)
+                val preferredY = if (p.y < cy) p.y - with(density) { 16.dp.toPx() } else p.y - cardH + with(density) { 16.dp.toPx() }
+                val byPx = preferredY.coerceIn(marginPx, maxY)
                 Card(
-                    Modifier.offset(x = bx, y = by).width(184.dp).zIndex(10f),
+                    Modifier
+                        .offset { IntOffset(bxPx.toInt(), byPx.toInt()) }
+                        .width(184.dp)
+                        .heightIn(max = (maxHeight - 16.dp).coerceAtLeast(120.dp))
+                        .onSizeChanged { cardSize = it }
+                        .zIndex(10f),
                     elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
                 ) {
-                    Column(Modifier.padding(10.dp)) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(dev.name, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             IconButton(onClick = { selectedId = null }, modifier = Modifier.size(20.dp)) {
