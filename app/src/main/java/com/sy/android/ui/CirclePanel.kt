@@ -51,7 +51,7 @@ internal fun CirclePanel(config: SyConfig, server: String, pin: String, username
         }
         LaunchedEffect(Unit) { if (code == null) submit(0) }
         Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-            if (code != null) Text("也可用上方用户名和 Aegis 码管理注销，无需加入圈子。")
+            if (code != null) Text("也可用上方圈子名和 Aegis 码管理注销，无需加入圈子。")
             if (message.isNotBlank()) Text(message)
             if (seconds > 0) Text("「$user」预计还剩 ${seconds / 60} 分 ${seconds % 60} 秒注销", color = MaterialTheme.colorScheme.error)
             Row {
@@ -68,7 +68,7 @@ internal fun CirclePanel(config: SyConfig, server: String, pin: String, username
             text = {
                 Column {
                     Text("$server · $user\n15 分钟后永久删除服务端圈子、密钥和所有设备授权。期间可撤销。本地历史不会被删除。")
-                    if (stage == 2) OutlinedTextField(typed, { typed = it }, singleLine = true, label = { Text("再次输入圈名") })
+                    if (stage == 2) OutlinedTextField(typed, { typed = it }, singleLine = true, label = { Text("再次输入圈子名") })
                 }
             },
             dismissButton = { TextButton(onClick = { stage = 0 }) { Text("返回") } },

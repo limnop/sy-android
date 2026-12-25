@@ -224,9 +224,9 @@ private fun SyncTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("状态：${serviceState.statusText}", style = MaterialTheme.typography.titleMedium)
-                    Text("同步圈：${config.username}", style = MaterialTheme.typography.bodyMedium)
+                    Text("圈子名：${config.username}", style = MaterialTheme.typography.bodyMedium)
                     Text("服务器：${config.server}", style = MaterialTheme.typography.bodyMedium)
-                    Text("设备来源名：${config.deviceName}", style = MaterialTheme.typography.bodyMedium)
+                    Text("用户名：${config.deviceName}", style = MaterialTheme.typography.bodyMedium)
                     Text("剪贴板后端：${serviceState.backendName}", style = MaterialTheme.typography.bodyMedium)
                     Text(
                         "最近同步：${serviceState.lastSummary}",
@@ -382,7 +382,7 @@ private data class ServerPreset(
 private val SERVER_PRESETS = listOf(
     ServerPreset(
         label = "主服务器 (sync)",
-        addr = "123.249.80.39:7788",
+        addr = "syclip.limnop.com:7788",
         pinnedSha256 = "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
     ),
 )
@@ -493,7 +493,7 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it; error = null },
-                    label = { Text(if (isRegisterMode) "新用户名（唯一同步圈标识）" else "用户名（同步圈）") },
+                    label = { Text(if (isRegisterMode) "新圈子名" else "圈子名") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -539,7 +539,7 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
                     CirclePanel(config, activeServer, activeFingerprint, username, totpCode) { totpCode = "" }
                 } else {
                     Text(
-                        "提交后将自动创建独立同步圈并生成 Aegis TOTP 密钥（用户名不可重复）。",
+                        "提交后将自动创建独立同步圈并生成 Aegis TOTP 密钥（圈子名不可重复）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -710,14 +710,14 @@ private fun SettingsTab(config: SyConfig, serviceRunning: Boolean) {
             .padding(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("设备与命名", style = MaterialTheme.typography.titleMedium)
+        Text("用户名与文件命名", style = MaterialTheme.typography.titleMedium)
         OutlinedTextField(
             value = deviceName,
             onValueChange = {
                 deviceName = it
                 config.deviceName = it
             },
-            label = { Text("本机来源名称（用于 时间-来源-后缀 命名）") },
+            label = { Text("用户名（用于同步历史与图片命名）") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
