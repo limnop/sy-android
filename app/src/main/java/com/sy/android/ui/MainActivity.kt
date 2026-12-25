@@ -80,7 +80,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.zIndex
@@ -94,12 +94,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Devices
@@ -753,7 +747,11 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
     }
 
     LaunchedEffect(Unit) {
-        while (true) { nowMs = System.currentTimeMillis(); delay(200) }
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            val active = animStartMs?.let { nowMs - it < 5000 } == true
+            delay(if (active) 40 else 200)
+        }
     }
     LaunchedEffect(probeState) {
         val r = probeState.events[selfId]?.takeIf { it.kind == EventKind.RESPONSE }?.unixMs ?: 0L
@@ -763,12 +761,6 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
     }
     LaunchedEffect(Unit) { SyncForegroundService.refreshDevices() }
 
-    val pulseTransition = rememberInfiniteTransition(label = "pulse")
-    val pulse by pulseTransition.animateFloat(
-        initialValue = 0.6f, targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(600, easing = LinearEasing), RepeatMode.Reverse),
-        label = "pulse",
-    )
 
     fun doProbe(target: ByteArray?) {
         SyncForegroundService.requestProbe(target)
@@ -827,6 +819,29 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f)),
                     )
                 }
+                // Expanding ripples around animating nodes (icon stays fixed).
+                val start = animStartMs
+                if (start != null && nowMs - start < 5000) {
+                    val baseR = 20.dp.toPx()
+                    val expand = 26.dp.toPx()
+                    val cycle = 1100f
+                    devices.forEachIndexed { i, dev ->
+                        if (animating(dev.deviceId)) {
+                            val p = positions[i]
+                            val (_, color) = status(dev.deviceId)
+                            val t1 = ((nowMs - start) % cycle) / cycle
+                            val t2 = ((nowMs - start + cycle / 2) % cycle) / cycle
+                            for (t in listOf(t1, t2)) {
+                                drawCircle(
+                                    color = color.copy(alpha = (1f - t) * 0.55f),
+                                    radius = baseR + t * expand,
+                                    center = p,
+                                    style = Stroke(width = 2.dp.toPx()),
+                                )
+                            }
+                        }
+                    }
+                }
             }
             Column(
                 Modifier
@@ -841,15 +856,12 @@ private fun DevicesTab(config: SyConfig, serviceState: SyncServiceState) {
             devices.forEachIndexed { i, dev ->
                 val p = positions[i]
                 val (label, color) = status(dev.deviceId)
-                val anim = animating(dev.deviceId)
                 val isSel = selectedId == dev.deviceId
                 val isSelf = dev.deviceId == selfId
-                val scale = if (anim) pulse else 1f
                 Column(
                     Modifier
                         .offset { IntOffset((p.x - with(density) { 44.dp.toPx() }).toInt(), (p.y - with(density) { 30.dp.toPx() }).toInt()) }
                         .width(88.dp)
-                        .graphicsLayer { scaleX = scale; scaleY = scale }
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isSel) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent)
                         .combinedClickable(

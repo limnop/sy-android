@@ -478,6 +478,19 @@ class SyncForegroundService : Service() {
                 }
             }
             _uploadState.value = _uploadState.value.copy(phase = "done", sent = total)
+            val targetName = _probeState.value.devices.firstOrNull { it.deviceId == target.toHex() }?.name
+                ?: target.toHex().take(8)
+            val preview = "→ $targetName: $nameSummary"
+            historyDb.insert(
+                HistoryRecord(
+                    id = id.toHex(), createdMs = System.currentTimeMillis(), direction = Direction.UP,
+                    source = config.deviceName, kind = "file", primaryMime = "application/octet-stream",
+                    preview = preview, totalBytes = total, sha256 = "",
+                    localUri = files.firstOrNull()?.first?.toString(), localDisplayPath = null, inlineText = null,
+                ),
+                config.historyMaxItems,
+            )
+            updateState { copy(lastSummary = preview, historyVersion = historyVersion + 1) }
         } catch (e: Exception) {
             Log.w(TAG, "Direct upload failed", e)
             setUploadError(e.message ?: "上传失败")
@@ -486,16 +499,32 @@ class SyncForegroundService : Service() {
 
     private fun handleDirectReceived(rec: com.sy.android.net.ReceivedClip) {
         val names = mutableListOf<String>()
+        var firstSaved: com.sy.android.data.SavedFileResult? = null
         for (rep in rec.clip.reps) {
             val name = rep.fileName ?: continue
             val saved = runCatching {
                 storage.saveSyncedFile(rec.createdMs, rec.source, rep.mime, name, rep.payload::openInput, subDir = "Received")
             }.onFailure { Log.w(TAG, "Direct save failed: ${it.message}") }.getOrNull()
-            if (saved != null) names.add(saved.fileName)
+            if (saved != null) {
+                names.add(saved.fileName)
+                if (firstSaved == null) firstSaved = saved
+            }
         }
+        val totalBytes = rec.clip.totalBytes
         rec.clip.cleanupTemps()
         if (names.isNotEmpty()) {
-            updateState { copy(lastSummary = "↓ 定向接收: ${names.joinToString(", ")}", historyVersion = historyVersion + 1) }
+            val preview = "← ${rec.source}: ${names.joinToString(", ")}"
+            historyDb.insert(
+                HistoryRecord(
+                    id = rec.id.toHex(), createdMs = rec.createdMs, direction = Direction.DOWN,
+                    source = rec.source, kind = "file", primaryMime = "application/octet-stream",
+                    preview = preview, totalBytes = totalBytes, sha256 = "",
+                    localUri = firstSaved?.contentUri?.toString(), localDisplayPath = firstSaved?.displayPath,
+                    inlineText = null,
+                ),
+                config.historyMaxItems,
+            )
+            updateState { copy(lastSummary = preview, historyVersion = historyVersion + 1) }
             notifyReceived(names)
         }
     }
