@@ -121,8 +121,9 @@ object ClipDataConverter {
     }
 
     /**
-     * Converts a received ClipItem into Android ClipData + persists files/images to FileStorage
-     * using `YYYYMMDD-HHMMSS-<source>.<ext>`.
+     * Converts a received ClipItem into Android ClipData + persists files/images to FileStorage.
+     * Named files keep their original name (different-content clashes get `-2`, `-3`…);
+     * unnamed images use `YYYYMMDD-HHMMSS-<source>.<ext>`.
      */
     fun materializeForAndroid(
         context: Context,

@@ -726,7 +726,7 @@ private fun SettingsTab(config: SyConfig, serviceRunning: Boolean) {
         Text("同步文件存放位置", style = MaterialTheme.typography.titleMedium)
         Text("当前目录：$storageLabel", style = MaterialTheme.typography.bodyMedium)
         Text(
-            "文件命名格式：YYYYMMDD-HHMMSS-<来源>.<后缀>",
+            "文件命名：保留原文件名，同名不同内容自动加 -2、-3 序号；图片等无名内容用时间戳命名",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
