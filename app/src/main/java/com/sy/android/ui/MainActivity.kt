@@ -444,7 +444,7 @@ private data class ServerPreset(
 private val SERVER_PRESETS = listOf(
     ServerPreset(
         label = "主服务器 (sync)",
-        addr = "syclip.limnop.com:7788",
+        addr = "sy.limnop.com:7788",
         pinnedSha256 = "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
     ),
 )
@@ -764,6 +764,7 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
     val density = LocalDensity.current
 
     var selectedId by remember { mutableStateOf<String?>(null) }
+    var kickConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
     var liveNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var animStartMs by remember { mutableStateOf<Long?>(null) }
     var animOutgoing by remember { mutableStateOf(false) }
@@ -945,7 +946,7 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
                 val gapPx = with(density) { 12.dp.toPx() }
                 val nodeHalfWPx = with(density) { 44.dp.toPx() }
                 val cardW = if (cardSize.width > 0) cardSize.width.toFloat() else with(density) { 184.dp.toPx() }
-                val fallbackHDp = if (dev.deviceId != selfId) 248.dp else 148.dp
+                val fallbackHDp = if (dev.deviceId != selfId) 296.dp else 148.dp
                 val cardH = if (cardSize.height > 0) cardSize.height.toFloat() else with(density) { fallbackHDp.toPx() }
                 val maxX = (wPx - cardW - marginPx).coerceAtLeast(marginPx)
                 val maxY = (hPx - cardH - marginPx).coerceAtLeast(marginPx)
@@ -983,10 +984,35 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
                                 onClick = { uploadTarget = dev.deviceId; uploadPicker.launch(arrayOf("*/*")) },
                                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                             ) { Text("上传文件", fontSize = 12.sp) }
+                            OutlinedButton(
+                                onClick = { kickConfirm = dev.deviceId to dev.name },
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD32F2F)),
+                            ) { Text("踢出圈子", fontSize = 12.sp) }
                         }
                     }
                 }
             }
+        }
+        kickConfirm?.let { (targetId, targetName) ->
+            AlertDialog(
+                onDismissRequest = { kickConfirm = null },
+                title = { Text("踢出设备") },
+                text = { Text("确定将「$targetName」踢出当前圈子吗？该设备将立即断开连接并吊销授权，如需重新加入需再次通过 Aegis 验证码配对。") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            serviceClient.kickDevice(targetId.hexToBytes())
+                            kickConfirm = null
+                            if (selectedId == targetId) selectedId = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
+                    ) { Text("确认踢出") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { kickConfirm = null }) { Text("取消") }
+                },
+            )
         }
         Button(
             onClick = { doProbe(null) },

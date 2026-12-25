@@ -138,6 +138,9 @@ class SyncForegroundService : Service() {
                     SyncIpc.MSG_REFRESH_DEVICES -> {
                         refreshDevices()
                     }
+                    SyncIpc.MSG_KICK_DEVICE -> {
+                        msg.data?.getByteArray("target")?.let { kickDevice(it) }
+                    }
                 }
             }
         })
@@ -894,6 +897,10 @@ class SyncForegroundService : Service() {
 
         fun refreshDevices() {
             if (_state.value.connected) ctrlChannel.trySend(Frame.DeviceListReq)
+        }
+
+        fun kickDevice(target: ByteArray) {
+            if (_state.value.connected) ctrlChannel.trySend(Frame.KickDevice(target))
         }
 
         private val _uploadState = MutableStateFlow(UploadState())

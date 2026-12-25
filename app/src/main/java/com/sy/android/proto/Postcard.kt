@@ -62,6 +62,8 @@ sealed class Frame {
     data class DirectStart(val id: ByteArray, val from: ByteArray, val target: ByteArray, val prefix: ByteArray) : Frame()
     /** 24 */
     data class DirectReject(val id: ByteArray, val reason: String) : Frame()
+    /** 25 */
+    data class KickDevice(val target: ByteArray) : Frame()
 
     fun encode(): ByteArray {
         val w = PostcardWriter()
@@ -189,6 +191,10 @@ sealed class Frame {
                 w.writeFixedBytes(id, 16)
                 w.writeString(reason)
             }
+            is KickDevice -> {
+                w.writeVarint(25)
+                w.writeFixedBytes(target, 16)
+            }
         }
         return w.toByteArray()
     }
@@ -228,6 +234,7 @@ sealed class Frame {
                 22 -> ProbeNotice(r.readFixedBytes(16), r.readString())
                 23 -> DirectStart(r.readFixedBytes(16), r.readFixedBytes(16), r.readFixedBytes(16), r.readFixedBytes(PREFIX_SIZE))
                 24 -> DirectReject(r.readFixedBytes(16), r.readString())
+                25 -> KickDevice(r.readFixedBytes(16))
                 else -> throw IllegalArgumentException("Unknown Frame tag: $tag")
             }
         }

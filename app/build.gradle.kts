@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,12 +14,34 @@ android {
         applicationId = "com.sy.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
+    }
+
+    val signingDir = listOfNotNull(
+        System.getenv("SYCLIP_SIGNING_DIR")?.let(::file),
+        file("${System.getProperty("user.home")}/.local/share/syclip-signing"),
+        file("/home/limnop/.local/share/syclip-signing"),
+    ).firstOrNull { File(it, "release.p12").isFile && File(it, "password").isFile }
+
+    signingConfigs {
+        if (signingDir != null) {
+            create("release") {
+                val pass = File(signingDir, "password").readText().trim()
+                storeFile = File(signingDir, "release.p12")
+                storeType = "PKCS12"
+                storePassword = pass
+                keyAlias = "syclip"
+                keyPassword = pass
+            }
+        }
     }
 
     buildTypes {
         release {
+            if (signingDir != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

@@ -24,6 +24,7 @@ internal object SyncIpc {
     const val MSG_UNREGISTER = 2
     const val MSG_REQUEST_PROBE = 3
     const val MSG_REFRESH_DEVICES = 4
+    const val MSG_KICK_DEVICE = 5
 
     const val MSG_STATE = 101
     const val MSG_PROBE = 102
@@ -150,6 +151,11 @@ class SyncServiceClient(context: Context) {
 
     fun refreshDevices() {
         sendToService(SyncIpc.MSG_REFRESH_DEVICES)
+    }
+
+    fun kickDevice(target: ByteArray) {
+        val bundle = Bundle().apply { putByteArray("target", target) }
+        sendToService(SyncIpc.MSG_KICK_DEVICE, bundle)
     }
 
     fun requestUpload(target: ByteArray, uris: List<Uri>) {
