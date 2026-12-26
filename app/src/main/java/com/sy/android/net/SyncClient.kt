@@ -26,6 +26,7 @@ import com.sy.android.proto.SyCrypto
 import com.sy.android.proto.toHex
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import okhttp3.Response
@@ -36,6 +37,9 @@ import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.util.BitSet
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "SyNet"
@@ -257,8 +261,28 @@ class IncomingAccumulator(
     private var curFile: File? = null
     private var curOut: FileOutputStream? = null
     private val doneReps = mutableListOf<ClipRep>()
+    private var ooo: OooState? = null
     private var finished = false
 
+    private class OooRepTarget(
+        val start: Long,
+        val len: Long,
+        val mime: String,
+        val fileName: String?,
+        val memBuf: ByteArray?,
+        val file: File?,
+        val raf: RandomAccessFile?,
+    )
+
+    private class OooState(
+        val totalBytes: Long,
+        val totalChunks: Int,
+        val received: BitSet,
+        var receivedCount: Int,
+        val targets: List<OooRepTarget>,
+    )
+
+    @Synchronized
     fun feed(data: ByteArray, last: Boolean): Boolean {
         val pt = dec.open(data, last)
         if (meta == null) {
@@ -316,6 +340,80 @@ class IncomingAccumulator(
         return last
     }
 
+    /** Out-of-order indexed chunk handler (`seq >= 1`). Thread-safe across core & relay sockets. */
+    @Synchronized
+    fun feedSeq(seq: Int, data: ByteArray, last: Boolean): Boolean {
+        val m = meta ?: error("Received ClipChunkSeq before metadata")
+        var state = ooo
+        if (state == null) {
+            doneReps.clear()
+            var offset = 0L
+            val targets = m.reps.map { r ->
+                val target = if (r.len > INLINE_THRESHOLD) {
+                    spoolDir.mkdirs()
+                    val f = File(spoolDir, "dl-${seqGen.incrementAndGet()}.tmp")
+                    val raf = RandomAccessFile(f, "rw")
+                    raf.setLength(r.len)
+                    OooRepTarget(offset, r.len, r.mime, r.fileName, null, f, raf)
+                } else {
+                    OooRepTarget(offset, r.len, r.mime, r.fileName, ByteArray(r.len.toInt()), null, null)
+                }
+                offset += r.len
+                target
+            }
+            val totalChunks = if (offset == 0L) 0 else ((offset + CHUNK_SIZE - 1) / CHUNK_SIZE).toInt()
+            state = OooState(offset, totalChunks, BitSet(totalChunks), 0, targets)
+            ooo = state
+        }
+        require(seq in 1..state.totalChunks) { "Chunk seq $seq out of range 1..${state.totalChunks}" }
+        val idx = seq - 1
+        if (state.received.get(idx)) return false // duplicate chunk
+        val expectedLast = (seq == state.totalChunks)
+        require(last == expectedLast) { "Chunk seq $seq unexpected last=$last (expected $expectedLast)" }
+        val pt = dec.openAt(seq, data, last)
+        val chunkStart = idx.toLong() * CHUNK_SIZE.toLong()
+        val expectedLen = minOf(state.totalBytes - chunkStart, CHUNK_SIZE.toLong()).toInt()
+        require(pt.size == expectedLen) { "Chunk seq $seq len ${pt.size} != expected $expectedLen" }
+        val chunkEnd = chunkStart + pt.size
+        for (t in state.targets) {
+            val repEnd = t.start + t.len
+            if (repEnd <= chunkStart || t.start >= chunkEnd) continue
+            val writeStart = maxOf(chunkStart, t.start)
+            val writeEnd = minOf(chunkEnd, repEnd)
+            val srcOff = (writeStart - chunkStart).toInt()
+            val dstOff = writeStart - t.start
+            val len = (writeEnd - writeStart).toInt()
+            if (t.memBuf != null) {
+                System.arraycopy(pt, srcOff, t.memBuf, dstOff.toInt(), len)
+            } else if (t.raf != null) {
+                val ch = t.raf.channel
+                val bb = ByteBuffer.wrap(pt, srcOff, len)
+                var pos = dstOff
+                while (bb.hasRemaining()) {
+                    pos += ch.write(bb, pos)
+                }
+            }
+        }
+        state.received.set(idx)
+        state.receivedCount++
+        if (state.receivedCount == state.totalChunks) {
+            ooo = null
+            doneReps.clear()
+            for (t in state.targets) {
+                val payload = if (t.raf != null && t.file != null) {
+                    runCatching { t.raf.close() }
+                    ClipPayload.TempFile(t.file)
+                } else {
+                    ClipPayload.Mem(t.memBuf ?: ByteArray(0))
+                }
+                doneReps.add(ClipRep(t.mime, t.len, t.fileName, payload))
+            }
+            finished = true
+            return true
+        }
+        return false
+    }
+
     private fun advanceEmptyReps() {
         val m = meta ?: return
         while (curRep < m.reps.size && m.reps[curRep].len == 0L) {
@@ -336,10 +434,16 @@ class IncomingAccumulator(
         )
     }
 
+    @Synchronized
     fun abort() {
         if (finished) return
         runCatching { curOut?.close() }
         curFile?.delete()
+        ooo?.targets?.forEach { t ->
+            runCatching { t.raf?.close() }
+            t.file?.delete()
+        }
+        ooo = null
         doneReps.forEach { it.payload.deleteIfTemp() }
     }
 
@@ -349,7 +453,54 @@ class IncomingAccumulator(
 }
 
 object ClipStreamer {
-    fun sendClip(
+    const val FEDERATED_THRESHOLD: Long = 256L * 1024L
+    const val PER_CHANNEL_QUEUE_LIMIT: Long = 1024L * 1024L
+
+    /**
+     * Backpressure work-stealing chunk dispatcher across core + auxiliary relays.
+     * Picks whichever WebSocket currently has the smallest queueSize() under the
+     * 1 MiB cap; if an auxiliary relay fails to send, prunes it and falls back
+     * to core seamlessly.
+     */
+    suspend fun dispatchChunk(
+        core: WebSocket,
+        relays: MutableList<WebSocket>,
+        frame: Frame.ClipChunkSeq,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean {
+        val bytes = frame.encode().toByteString()
+        while (true) {
+            if (isCancelled()) return false
+            var bestWs: WebSocket? = null
+            var bestQueue = Long.MAX_VALUE
+            var bestIsRelay = false
+            for (r in relays) {
+                val q = r.queueSize()
+                if (q < PER_CHANNEL_QUEUE_LIMIT && q < bestQueue) {
+                    bestQueue = q
+                    bestWs = r
+                    bestIsRelay = true
+                }
+            }
+            val coreQ = core.queueSize()
+            if (coreQ < PER_CHANNEL_QUEUE_LIMIT && coreQ < bestQueue) {
+                bestWs = core
+                bestIsRelay = false
+            }
+            if (bestWs == null) {
+                delay(10)
+                continue
+            }
+            if (bestWs.send(bytes)) return true
+            if (bestIsRelay) {
+                relays.remove(bestWs)
+            } else {
+                return false
+            }
+        }
+    }
+
+    suspend fun sendClip(
         ws: WebSocket,
         keys: Keys,
         deviceId: ByteArray,
@@ -357,6 +508,7 @@ object ClipStreamer {
         createdMs: Long,
         source: String,
         clip: ClipItem,
+        relays: List<WebSocket> = emptyList(),
     ) {
         val enc = StreamEncryptor.create(keys.encKey, itemId)
         val meta = ClipMeta(
@@ -372,10 +524,19 @@ object ClipStreamer {
             "WebSocket send failed (ClipStart)"
         }
         val metaLast = remaining == 0L
-        val metaCt = enc.seal(meta.encode(), metaLast)
+        val (_, metaCt) = enc.sealIndexed(meta.encode(), metaLast)
         check(ws.send(Frame.ClipChunk(itemId, metaLast, metaCt).encode().toByteString())) {
             "WebSocket send failed (ClipMeta)"
         }
+
+        val activeRelays = mutableListOf<WebSocket>()
+        if (clip.totalBytes > FEDERATED_THRESHOLD && relays.isNotEmpty()) {
+            val routeBytes = Frame.RelayRoute(itemId, null).encode().toByteString()
+            for (r in relays) {
+                if (r.send(routeBytes)) activeRelays.add(r)
+            }
+        }
+        val multi = activeRelays.isNotEmpty()
 
         val buf = ByteArray(CHUNK_SIZE)
         for (rep in clip.reps) {
@@ -389,6 +550,7 @@ object ClipStreamer {
                         val n = input.read(buf, filled, want - filled)
                         if (n <= 0) {
                             ws.send(Frame.ClipAbort(itemId).encode().toByteString())
+                            activeRelays.forEach { it.send(Frame.ClipAbort(itemId).encode().toByteString()) }
                             error("Payload shorter than announced")
                         }
                         filled += n
@@ -397,13 +559,19 @@ object ClipStreamer {
                     remaining -= filled
                     val last = remaining == 0L
                     val chunk = if (filled == buf.size) buf else buf.copyOf(filled)
-                    val ct = enc.seal(chunk, last)
-                    check(ws.send(Frame.ClipChunk(itemId, last, ct).encode().toByteString())) {
-                        "WebSocket send failed (ClipChunk)"
+                    val (seq, ct) = enc.sealIndexed(chunk, last)
+                    if (multi) {
+                        check(dispatchChunk(ws, activeRelays, Frame.ClipChunkSeq(itemId, seq, last, ct))) {
+                            "WebSocket send failed (ClipChunkSeq)"
+                        }
+                    } else {
+                        check(ws.send(Frame.ClipChunk(itemId, last, ct).encode().toByteString())) {
+                            "WebSocket send failed (ClipChunk)"
+                        }
                     }
                 }
             }
         }
-        Log.i(TAG, "Sent item ${itemId.toHex().take(8)} (${clip.reps.size} reps, ${clip.totalBytes} B)")
+        Log.i(TAG, "Sent item ${itemId.toHex().take(8)} (${clip.reps.size} reps, ${clip.totalBytes} B, multi=$multi)")
     }
 }

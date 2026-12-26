@@ -40,6 +40,16 @@ class SyProtoTest {
             Frame.Pong,
             Frame.CircleControl("alice", 1, "123456", "alice"),
             Frame.CircleStatus(900),
+            Frame.ClusterRelays(
+                listOf(RelayEndpoint("sy.limnop.com:7788", "abcd")),
+                ByteArray(32) { 0xAA.toByte() },
+                1_800_000_000L,
+            ),
+            Frame.RelayLogin("alice", ByteArray(16) { 9 }, ByteArray(32) { 0xBB.toByte() }, 1_800_000_000L),
+            Frame.ClipChunkSeq(ByteArray(16) { 4 }, 7, false, byteArrayOf(1, 2, 3, 4)),
+            Frame.RelayRoute(ByteArray(16) { 4 }, null),
+            Frame.RelayRoute(ByteArray(16) { 4 }, ByteArray(16) { 6 }),
+            Frame.ClusterRelaysReq,
         )
         for (f in frames) {
             val encoded = f.encode()
@@ -118,5 +128,37 @@ class SyProtoTest {
             fail("Expected AEAD failure for truncated stream")
         } catch (_: Exception) {
         }
+    }
+
+    @Test
+    fun federatedWireMatchesRustAndOutOfOrderOpenAt() {
+        assertArrayEquals(byteArrayOf(30), Frame.ClusterRelaysReq.encode())
+        val routeNone = ByteArray(18).apply {
+            this[0] = 29
+            for (i in 1..16) this[i] = 4
+            this[17] = 0
+        }
+        assertArrayEquals(routeNone, Frame.RelayRoute(ByteArray(16) { 4 }, null).encode())
+
+        val key = SyCrypto.randomBytes(32)
+        val itemId = ByteArray(16) { 0x33 }
+        val data = ByteArray(CHUNK_SIZE * 3 + 77) { ((it * 7) and 0xFF).toByte() }
+        val enc = StreamEncryptor.create(key, itemId)
+        val sealed = mutableListOf<Triple<Int, Boolean, ByteArray>>()
+        var off = 0
+        while (off < data.size) {
+            val end = minOf(off + CHUNK_SIZE, data.size)
+            val last = end == data.size
+            val (seq, ct) = enc.sealIndexed(data.copyOfRange(off, end), last)
+            sealed.add(Triple(seq, last, ct))
+            off = end
+        }
+        val dec = StreamDecryptor(key, itemId, enc.prefix)
+        val restored = ByteArray(data.size)
+        for ((seq, last, ct) in sealed.reversed()) {
+            val pt = dec.openAt(seq, ct, last)
+            System.arraycopy(pt, 0, restored, seq * CHUNK_SIZE, pt.size)
+        }
+        assertArrayEquals(data, restored)
     }
 }

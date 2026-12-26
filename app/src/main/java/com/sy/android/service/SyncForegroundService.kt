@@ -25,6 +25,7 @@ import android.os.Messenger
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -51,6 +52,7 @@ import com.sy.android.proto.Keys
 import com.sy.android.proto.Representation
 import com.sy.android.proto.StreamEncryptor
 import com.sy.android.proto.PROTOCOL_VERSION
+import com.sy.android.proto.RelayEndpoint
 import com.sy.android.proto.StreamDecryptor
 import com.sy.android.proto.SyCrypto
 import com.sy.android.proto.toHex
@@ -84,7 +86,7 @@ private const val TAG = "SyService"
 private const val CHANNEL_ID = "sy_sync_persistent"
 private const val NOTIF_ID = 1001
 
-private data class UploadRequest(val target: ByteArray, val uris: List<Uri>)
+private data class UploadRequest(val target: ByteArray?, val uris: List<Uri>)
 
 data class SyncServiceState(
     val running: Boolean = false,
@@ -94,6 +96,9 @@ data class SyncServiceState(
     val statusText: String = "未运行",
     val lastSummary: String = "等待剪贴板同步...",
     val historyVersion: Long = 0L,
+    val activeSendIds: String = "",
+    val activeRecvIds: String = "",
+    val activeRelays: Int = 0,
 )
 
 class SyncForegroundService : Service() {
@@ -213,6 +218,19 @@ class SyncForegroundService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_RECONNECT -> {
+                if (!config.isPaired()) {
+                    updateState { copy(running = false, connected = false, statusText = "未配对") }
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startForegroundCompat(buildNotification(_state.value))
+                refreshClipboardBackend()
+                syncJob?.cancel()
+                updateState { copy(running = true, connected = false, statusText = "切换服务器，重连中...") }
+                syncJob = scope.launch { runSyncLoop() }
+                return START_STICKY
+            }
             ACTION_DIRECT_UPLOAD -> {
                 val target = intent.getByteArrayExtra(EXTRA_TARGET)
                 val uris = ArrayList<Uri>()
@@ -222,7 +240,7 @@ class SyncForegroundService : Service() {
                         clip.getItemAt(i)?.uri?.let { uris.add(it) }
                     }
                 }
-                if (target != null && uris.isNotEmpty()) {
+                if (uris.isNotEmpty()) {
                     handleUploadRequest(target, uris)
                 }
                 if (_state.value.running) return START_STICKY
@@ -316,6 +334,176 @@ class SyncForegroundService : Service() {
         val closed = CompletableDeferred<Throwable?>()
         val inflight = ConcurrentHashMap<String, IncomingAccumulator>()
         val spoolDir = File(cacheDir, "spool").apply { mkdirs() }
+        val activeRelays = CopyOnWriteArrayList<WebSocket>()
+        val relayJobs = CopyOnWriteArrayList<Job>()
+        // Real data-flow tracking per item id:
+        // flowSenders[id] = sender device hex currently pushing to server (device -> server)
+        // flowReceivers[id] = receiver device hex set currently pulling from server (server -> device)
+        val flowLock = Any()
+        val flowSenders = HashMap<String, String>()
+        val flowReceivers = HashMap<String, MutableSet<String>>()
+
+        fun publishFlowsLocked() {
+            val s = flowSenders.values.distinct().joinToString(",")
+            val r = flowReceivers.values.flatten().distinct().joinToString(",")
+            if (_state.value.activeSendIds != s || _state.value.activeRecvIds != r) {
+                updateState { copy(activeSendIds = s, activeRecvIds = r) }
+            }
+        }
+
+        fun flowStart(itemIdHex: String, senderHex: String, receivers: Collection<String>) = synchronized(flowLock) {
+            flowSenders[itemIdHex] = senderHex
+            if (receivers.isNotEmpty()) {
+                flowReceivers.getOrPut(itemIdHex) { LinkedHashSet() }.addAll(receivers)
+            }
+            publishFlowsLocked()
+        }
+
+        fun flowSenderDone(itemIdHex: String) = synchronized(flowLock) {
+            if (flowSenders.remove(itemIdHex) != null) publishFlowsLocked()
+        }
+
+        fun flowReceiverDone(itemIdHex: String, receiverHex: String, clearSenderToo: Boolean = false) = synchronized(flowLock) {
+            var changed = false
+            flowReceivers[itemIdHex]?.let { set ->
+                if (set.remove(receiverHex)) changed = true
+                if (set.isEmpty()) flowReceivers.remove(itemIdHex)
+            }
+            if (clearSenderToo && flowSenders.remove(itemIdHex) != null) changed = true
+            if (changed) publishFlowsLocked()
+        }
+
+        fun flowClearItem(itemIdHex: String) = synchronized(flowLock) {
+            val a = flowSenders.remove(itemIdHex) != null
+            val b = flowReceivers.remove(itemIdHex) != null
+            if (a || b) publishFlowsLocked()
+        }
+
+        fun flowClearAll() = synchronized(flowLock) {
+            val had = flowSenders.isNotEmpty() || flowReceivers.isNotEmpty()
+            flowSenders.clear()
+            flowReceivers.clear()
+            if (had) publishFlowsLocked()
+        }
+
+        fun handleChunkSeq(f: Frame.ClipChunkSeq, coreWs: WebSocket) {
+            val key = f.id.toHex()
+            val acc = inflight[key] ?: return
+            try {
+                if (acc.feedSeq(f.seq, f.data, f.last)) {
+                    if (inflight.remove(key) != null) {
+                        flowReceiverDone(key, selfIdHex, clearSenderToo = true)
+                        coreWs.send(Frame.TransferDone(f.id, devId, 1).encode().toByteString())
+                        val rec = acc.toReceivedClip()
+                        if (acc.direct) handleDirectReceived(rec) else handleReceivedClip(rec)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Dropping incoming federated clip: ${e.message}")
+                inflight.remove(key)?.abort()
+                flowClearItem(key)
+            }
+        }
+
+        fun clearRelays() {
+            relayJobs.forEach { it.cancel() }
+            relayJobs.clear()
+            activeRelays.forEach { it.cancel() }
+            activeRelays.clear()
+            if (_state.value.activeRelays != 0) {
+                updateState { copy(activeRelays = 0) }
+            }
+        }
+
+        fun configureRelays(endpoints: List<RelayEndpoint>, ticket: ByteArray, expiresUnix: Long, coreWs: WebSocket) {
+            clearRelays()
+            if (ticket.isEmpty() || expiresUnix == 0L) return
+            val seen = HashSet<String>()
+            seen.add(config.server.trim())
+            for (ep in endpoints) {
+                val addr = ep.addr.trim()
+                if (addr.isEmpty() || !seen.add(addr)) continue
+                val job = scope.launch {
+                    var relayBackoff = 1000L
+                    while (isActive) {
+                        val rBundle = TofuTls.buildClient(ep.fingerprint.trim().takeIf { it.length == 64 })
+                        val rReq = Request.Builder().url(TofuTls.normalizeWsUrl(addr)).build()
+                        val rAuth = CompletableDeferred<Unit>()
+                        val rClosed = CompletableDeferred<Unit>()
+                        val rWs = rBundle.client.newWebSocket(rReq, object : WebSocketListener() {
+                            override fun onOpen(webSocket: WebSocket, response: Response) {
+                                webSocket.send(Frame.Hello(PROTOCOL_VERSION, devId).encode().toByteString())
+                            }
+                            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                                try {
+                                    when (val rf = Frame.decode(bytes.toByteArray())) {
+                                        is Frame.Challenge -> {
+                                            webSocket.send(
+                                                Frame.RelayLogin(config.username, devId, ticket, expiresUnix)
+                                                    .encode().toByteString()
+                                            )
+                                        }
+                                        Frame.AuthOk -> rAuth.complete(Unit)
+                                        is Frame.AuthFail -> {
+                                            rAuth.completeExceptionally(IllegalStateException(rf.reason))
+                                            webSocket.close(1000, "relay auth fail")
+                                        }
+                                        Frame.Ping -> webSocket.send(Frame.Pong.encode().toByteString())
+                                        is Frame.ClipChunkSeq -> handleChunkSeq(rf, coreWs)
+                                        is Frame.ClipAbort -> {
+                                            val key = rf.id.toHex()
+                                            inflight.remove(key)?.abort()
+                                            flowClearItem(key)
+                                        }
+                                        else -> {}
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Relay frame error ($addr): ${e.message}")
+                                }
+                            }
+                            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                                rAuth.completeExceptionally(IllegalStateException("Closed"))
+                                rClosed.complete(Unit)
+                            }
+                            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                                rAuth.completeExceptionally(t)
+                                rClosed.complete(Unit)
+                            }
+                        })
+                        var rPingJob: Job? = null
+                        try {
+                            rAuth.await()
+                            relayBackoff = 1000L
+                            activeRelays.add(rWs)
+                            updateState { copy(activeRelays = activeRelays.size) }
+                            Log.i(TAG, "Auxiliary relay connected: $addr")
+                            rPingJob = launch {
+                                while (isActive) {
+                                    delay(30_000L)
+                                    if (!rWs.send(Frame.Ping.encode().toByteString())) break
+                                }
+                            }
+                            rClosed.await()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Auxiliary relay $addr ended: ${e.message}")
+                        } finally {
+                            rPingJob?.cancel()
+                            if (activeRelays.remove(rWs)) {
+                                updateState { copy(activeRelays = activeRelays.size) }
+                            }
+                            rWs.cancel()
+                            rBundle.client.dispatcher.executorService.shutdown()
+                            rBundle.client.connectionPool.evictAll()
+                        }
+                        delay(relayBackoff)
+                        relayBackoff = (relayBackoff * 2).coerceAtMost(30_000L)
+                    }
+                }
+                relayJobs.add(job)
+            }
+        }
 
         val ws = bundle.client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -342,7 +530,9 @@ class SyncForegroundService : Service() {
                                 inflight.clear()
                             }
                             val dec = StreamDecryptor(keys.encKey, f.id, f.prefix)
-                            inflight[f.id.toHex()] = IncomingAccumulator(f.id, f.from, dec, spoolDir, config.maxItemBytes)
+                            val key = f.id.toHex()
+                            inflight[key] = IncomingAccumulator(f.id, f.from, dec, spoolDir, config.maxItemBytes)
+                            flowStart(key, f.from.toHex(), listOf(selfIdHex))
                         }
                         is Frame.ClipChunk -> {
                             val key = f.id.toHex()
@@ -362,11 +552,14 @@ class SyncForegroundService : Service() {
                                     if (!f.last) webSocket.send(Frame.ClipDecision(f.id, receive).encode().toByteString())
                                     if (!receive) {
                                         inflight.remove(key)?.abort()
+                                        flowClearItem(key)
                                         return
                                     }
                                 }
                                 if (complete) {
                                     inflight.remove(key)
+                                    flowReceiverDone(key, selfIdHex, clearSenderToo = true)
+                                    webSocket.send(Frame.TransferDone(f.id, devId, 1).encode().toByteString())
                                     val rec = acc.toReceivedClip()
                                     if (acc.direct) handleDirectReceived(rec) else handleReceivedClip(rec)
                                 }
@@ -376,16 +569,37 @@ class SyncForegroundService : Service() {
                                 }
                                 Log.w(TAG, "Dropping incoming clip: ${e.message}")
                                 inflight.remove(key)?.abort()
+                                flowClearItem(key)
                             }
                         }
                         is Frame.ClipAbort -> {
-                            inflight.remove(f.id.toHex())?.abort()
+                            val key = f.id.toHex()
+                            inflight.remove(key)?.abort()
+                            flowClearItem(key)
+                        }
+                        is Frame.ClipChunkSeq -> {
+                            handleChunkSeq(f, webSocket)
+                        }
+                        is Frame.TransferDone -> {
+                            val key = f.id.toHex()
+                            if (f.stage == 0) {
+                                flowSenderDone(key)
+                            } else if (f.stage == 1) {
+                                flowReceiverDone(key, f.peer.toHex())
+                            }
+                        }
+                        is Frame.ClusterRelays -> {
+                            if (config.federated) {
+                                configureRelays(f.relays, f.ticket, f.expiresUnix, webSocket)
+                            }
                         }
                         is Frame.DirectStart -> {
                             if (inflight.size >= 4) { inflight.values.forEach { it.abort() }; inflight.clear() }
                             val dec = StreamDecryptor(keys.encKey, f.id, f.prefix)
                             val limit = if (config.directUploadMaxBytes == 0L) Long.MAX_VALUE else config.directUploadMaxBytes
-                            inflight[f.id.toHex()] = IncomingAccumulator(f.id, f.from, dec, spoolDir, limit, direct = true)
+                            val key = f.id.toHex()
+                            inflight[key] = IncomingAccumulator(f.id, f.from, dec, spoolDir, limit, direct = true)
+                            flowStart(key, f.from.toHex(), listOf(selfIdHex))
                         }
                         is Frame.DirectReject -> {
                             uploadCancel.set(true)
@@ -435,6 +649,9 @@ class SyncForegroundService : Service() {
             // Declare device metadata (marks this peer probe-capable) and fetch the roster.
             ws.send(Frame.DeviceInfo("phone", "Android ${Build.VERSION.RELEASE}").encode().toByteString())
             ws.send(Frame.DeviceListReq.encode().toByteString())
+            if (config.federated) {
+                ws.send(Frame.ClusterRelaysReq.encode().toByteString())
+            }
             while (true) { ctrlChannel.tryReceive().getOrNull() ?: break }
             val ctrlJob = scope.launch {
                 for (f in ctrlChannel) {
@@ -444,7 +661,15 @@ class SyncForegroundService : Service() {
             while (true) { uploadChannel.tryReceive().getOrNull() ?: break }
             val uploadJob = scope.launch {
                 for (req in uploadChannel) {
-                    streamDirectUpload(ws, keys, devId, req.target, req.uris)
+                    streamDirectUpload(
+                        ws, activeRelays.toList(), keys, devId, req.target, req.uris,
+                        onStartFlow = { idHex, receivers -> flowStart(idHex, selfIdHex, receivers) },
+                        onSenderDone = { idHex ->
+                            flowSenderDone(idHex)
+                            scope.launch { delay(180_000L); flowClearItem(idHex) }
+                        },
+                        onAbortFlow = { idHex -> flowClearItem(idHex) },
+                    )
                 }
             }
 
@@ -452,6 +677,12 @@ class SyncForegroundService : Service() {
                 while (isActive) {
                     delay(30_000L)
                     if (!ws.send(Frame.Ping.encode().toByteString())) break
+                }
+            }
+            val ticketJob = scope.launch {
+                while (isActive && config.federated) {
+                    delay(4L * 3600_000L)
+                    if (!ws.send(Frame.ClusterRelaysReq.encode().toByteString())) break
                 }
             }
             val sendJob = scope.launch {
@@ -462,10 +693,19 @@ class SyncForegroundService : Service() {
                     }
                     try {
                         val itemId = SyCrypto.randomBytes(16)
+                        val idHex = itemId.toHex()
                         val createdMs = System.currentTimeMillis()
                         val source = config.deviceName
                         val sha = clip.contentSha256Hex()
-                        ClipStreamer.sendClip(ws, keys, devId, itemId, createdMs, source, clip)
+                        val others = _probeState.value.devices.map { it.deviceId }.filter { it != selfIdHex }
+                        flowStart(idHex, selfIdHex, others)
+                        try {
+                            ClipStreamer.sendClip(ws, keys, devId, itemId, createdMs, source, clip, activeRelays.toList())
+                            ws.send(Frame.TransferDone(itemId, devId, 0).encode().toByteString())
+                        } finally {
+                            flowSenderDone(idHex)
+                            scope.launch { delay(180_000L); flowClearItem(idHex) }
+                        }
                         recordOutgoing(itemId, createdMs, source, sha, clip)
                     } catch (e: Exception) {
                         Log.w(TAG, "Upload failed", e)
@@ -479,13 +719,19 @@ class SyncForegroundService : Service() {
 
             val err = closed.await()
             pingJob.cancel()
+            ticketJob.cancel()
             sendJob.cancel()
             ctrlJob.cancel()
             uploadJob.cancel()
             if (err != null) throw err
         } finally {
+            clearRelays()
             inflight.values.forEach { it.abort() }
             inflight.clear()
+            flowClearAll()
+            if (_state.value.activeRelays != 0) {
+                updateState { copy(activeRelays = 0) }
+            }
             ws.cancel()
             bundle.client.dispatcher.executorService.shutdown()
             bundle.client.connectionPool.evictAll()
@@ -511,10 +757,22 @@ class SyncForegroundService : Service() {
         }
     }.getOrNull()
 
-    /** Stream SAF documents to one target as a targeted transfer. Constant memory
-     *  (64 KiB buffer); throttles on the WebSocket queue so slow links don't bloat RAM. */
-    private suspend fun streamDirectUpload(ws: WebSocket, keys: Keys, devId: ByteArray, target: ByteArray, uris: List<Uri>) {
+    /** Stream SAF documents to one target (or broadcast to all circle devices when
+     *  [target] is null). Constant memory (64 KiB buffer) with backpressure. */
+    private suspend fun streamDirectUpload(
+        ws: WebSocket,
+        relays: List<WebSocket>,
+        keys: Keys,
+        devId: ByteArray,
+        target: ByteArray?,
+        uris: List<Uri>,
+        onStartFlow: (String, Collection<String>) -> Unit,
+        onSenderDone: (String) -> Unit,
+        onAbortFlow: (String) -> Unit,
+    ) {
         uploadCancel.set(false)
+        var startedIdHex: String? = null
+        var sentAll = false
         try {
             val files = uris.mapNotNull { uri ->
                 val ns = queryNameSize(uri) ?: return@mapNotNull null
@@ -524,10 +782,20 @@ class SyncForegroundService : Service() {
             if (files.isEmpty()) { setUploadError("没有可上传的文件（或无法确定大小）"); return }
             val total = files.sumOf { it.third }
             val id = SyCrypto.randomBytes(16)
+            val idHex = id.toHex()
             val nameSummary = if (files.size == 1) files[0].second else "${files[0].second} (+${files.size - 1} 个文件)"
-            setUploadState(UploadState("active", target.toHex(), nameSummary, total, 0, ""))
+            val targetHex = target?.toHex() ?: "__server__"
+            setUploadState(UploadState("active", targetHex, nameSummary, total, 0, ""))
+            val receivers = if (target != null) {
+                listOf(target.toHex())
+            } else {
+                _probeState.value.devices.map { it.deviceId }.filter { it != selfIdHex }
+            }
+            startedIdHex = idHex
+            onStartFlow(idHex, receivers)
             val enc = StreamEncryptor.create(keys.encKey, id)
-            if (!ws.send(Frame.DirectStart(id, devId, target, enc.prefix).encode().toByteString())) { setUploadError("发送失败"); return }
+            val startTarget = target ?: ByteArray(16) // all-zero target = broadcast direct file transfer
+            if (!ws.send(Frame.DirectStart(id, devId, startTarget, enc.prefix).encode().toByteString())) { setUploadError("发送失败"); return }
             val meta = ClipMeta(
                 createdUnixMs = System.currentTimeMillis(),
                 reps = files.map { Representation("application/octet-stream", it.third, it.second) },
@@ -535,7 +803,18 @@ class SyncForegroundService : Service() {
             )
             var remaining = total
             val metaLast = remaining == 0L
-            ws.send(Frame.ClipChunk(id, metaLast, enc.seal(meta.encode(), metaLast)).encode().toByteString())
+            val (_, metaCt) = enc.sealIndexed(meta.encode(), metaLast)
+            ws.send(Frame.ClipChunk(id, metaLast, metaCt).encode().toByteString())
+
+            val activeRelays = mutableListOf<WebSocket>()
+            if (total > ClipStreamer.FEDERATED_THRESHOLD && relays.isNotEmpty()) {
+                val routeBytes = Frame.RelayRoute(id, target).encode().toByteString()
+                for (r in relays) {
+                    if (r.send(routeBytes)) activeRelays.add(r)
+                }
+            }
+            val multi = activeRelays.isNotEmpty()
+
             val buf = ByteArray(CHUNK_SIZE)
             var sentBytes = 0L
             var lastEmitMs = SystemClock.elapsedRealtime()
@@ -544,7 +823,11 @@ class SyncForegroundService : Service() {
                 input.use {
                     var left = size
                     while (left > 0) {
-                        if (uploadCancel.get()) { ws.send(Frame.ClipAbort(id).encode().toByteString()); setUploadError("上传已取消"); return }
+                        if (uploadCancel.get()) {
+                            ws.send(Frame.ClipAbort(id).encode().toByteString())
+                            activeRelays.forEach { r -> r.send(Frame.ClipAbort(id).encode().toByteString()) }
+                            setUploadError("上传已取消"); return
+                        }
                         val want = minOf(left, CHUNK_SIZE.toLong()).toInt()
                         var filled = 0
                         while (filled < want) {
@@ -556,12 +839,28 @@ class SyncForegroundService : Service() {
                         left -= filled; remaining -= filled; sentBytes += filled
                         val last = remaining == 0L
                         val chunk = if (filled == buf.size) buf else buf.copyOf(filled)
-                        val ct = enc.seal(chunk, last)
-                        while (ws.queueSize() > 4L * 1024 * 1024) {
-                            delay(20)
-                            if (uploadCancel.get()) { ws.send(Frame.ClipAbort(id).encode().toByteString()); setUploadError("上传已取消"); return }
+                        val (seq, ct) = enc.sealIndexed(chunk, last)
+                        if (multi) {
+                            val ok = ClipStreamer.dispatchChunk(
+                                ws, activeRelays, Frame.ClipChunkSeq(id, seq, last, ct)
+                            ) { uploadCancel.get() }
+                            if (!ok) {
+                                if (uploadCancel.get()) {
+                                    ws.send(Frame.ClipAbort(id).encode().toByteString())
+                                    activeRelays.forEach { r -> r.send(Frame.ClipAbort(id).encode().toByteString()) }
+                                    setUploadError("上传已取消")
+                                } else {
+                                    setUploadError("连接中断")
+                                }
+                                return
+                            }
+                        } else {
+                            while (ws.queueSize() > 4L * 1024 * 1024) {
+                                delay(20)
+                                if (uploadCancel.get()) { ws.send(Frame.ClipAbort(id).encode().toByteString()); setUploadError("上传已取消"); return }
+                            }
+                            if (!ws.send(Frame.ClipChunk(id, last, ct).encode().toByteString())) { setUploadError("连接中断"); return }
                         }
-                        if (!ws.send(Frame.ClipChunk(id, last, ct).encode().toByteString())) { setUploadError("连接中断"); return }
                         val nowElapsed = SystemClock.elapsedRealtime()
                         if (last || nowElapsed - lastEmitMs >= 150L) {
                             lastEmitMs = nowElapsed
@@ -570,9 +869,21 @@ class SyncForegroundService : Service() {
                     }
                 }
             }
+            // Wait until all queued bytes have actually flushed to the network before
+            // declaring sender->server done (otherwise OkHttp's async queue makes the
+            // sender animation stop prematurely while still uploading).
+            while (!uploadCancel.get() && (ws.queueSize() > 0L || activeRelays.any { it.queueSize() > 0L })) {
+                delay(30)
+            }
+            sentAll = true
+            ws.send(Frame.TransferDone(id, devId, 0).encode().toByteString())
             setUploadState(_uploadState.value.copy(phase = "done", sent = total))
-            val targetName = _probeState.value.devices.firstOrNull { it.deviceId == target.toHex() }?.name
-                ?: target.toHex().take(8)
+            val targetName = if (target == null) {
+                "全体设备"
+            } else {
+                _probeState.value.devices.firstOrNull { it.deviceId == target.toHex() }?.name
+                    ?: target.toHex().take(8)
+            }
             val preview = "→ $targetName: $nameSummary"
             historyDb.insert(
                 HistoryRecord(
@@ -587,6 +898,11 @@ class SyncForegroundService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "Direct upload failed", e)
             setUploadError(e.message ?: "上传失败")
+        } finally {
+            val idHex = startedIdHex
+            if (idHex != null) {
+                if (sentAll) onSenderDone(idHex) else onAbortFlow(idHex)
+            }
         }
     }
 
@@ -853,11 +1169,11 @@ class SyncForegroundService : Service() {
         }
     }
 
-    private fun handleUploadRequest(target: ByteArray, uris: List<Uri>) {
+    private fun handleUploadRequest(target: ByteArray?, uris: List<Uri>) {
         if (_state.value.connected) {
             uploadChannel.trySend(UploadRequest(target, uris))
         } else {
-            setUploadState(UploadState("error", target.toHex(), "", 0, 0, "未连接服务器"))
+            setUploadState(UploadState("error", target?.toHex() ?: "__server__", "", 0, 0, "未连接服务器"))
         }
     }
 
@@ -867,6 +1183,7 @@ class SyncForegroundService : Service() {
         const val ACTION_TOGGLE_PAUSE = "com.sy.android.ACTION_TOGGLE_PAUSE"
         const val ACTION_UPLOAD_NOW = "com.sy.android.ACTION_UPLOAD_NOW"
         const val ACTION_RELOAD_BACKEND = "com.sy.android.ACTION_RELOAD_BACKEND"
+        const val ACTION_RECONNECT = "com.sy.android.ACTION_RECONNECT"
         const val ACTION_PUSH_URI = "com.sy.android.ACTION_PUSH_URI"
         const val ACTION_DIRECT_UPLOAD = "com.sy.android.ACTION_DIRECT_UPLOAD"
         const val EXTRA_URI = "extra_uri"
@@ -908,12 +1225,12 @@ class SyncForegroundService : Service() {
         private val uploadChannel = Channel<UploadRequest>(Channel.BUFFERED)
         private val uploadCancel = AtomicBoolean(false)
 
-        /** Request a targeted upload of [uris] to [target]. */
-        fun requestUpload(target: ByteArray, uris: List<Uri>) {
+        /** Request a targeted upload of [uris] to [target] (or null to broadcast to all). */
+        fun requestUpload(target: ByteArray?, uris: List<Uri>) {
             if (_state.value.connected) {
                 uploadChannel.trySend(UploadRequest(target, uris))
             } else {
-                _uploadState.value = UploadState("error", target.toHex(), "", 0, 0, "未连接服务器")
+                _uploadState.value = UploadState("error", target?.toHex() ?: "__server__", "", 0, 0, "未连接服务器")
             }
         }
 

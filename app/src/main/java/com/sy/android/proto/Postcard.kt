@@ -64,6 +64,18 @@ sealed class Frame {
     data class DirectReject(val id: ByteArray, val reason: String) : Frame()
     /** 25 */
     data class KickDevice(val target: ByteArray) : Frame()
+    /** 26 */
+    data class ClusterRelays(val relays: List<RelayEndpoint>, val ticket: ByteArray, val expiresUnix: Long) : Frame()
+    /** 27 */
+    data class RelayLogin(val username: String, val deviceId: ByteArray, val ticket: ByteArray, val expiresUnix: Long) : Frame()
+    /** 28 */
+    data class ClipChunkSeq(val id: ByteArray, val seq: Int, val last: Boolean, val data: ByteArray) : Frame()
+    /** 29 */
+    data class RelayRoute(val id: ByteArray, val target: ByteArray?) : Frame()
+    /** 30 */
+    data object ClusterRelaysReq : Frame()
+    /** 31 */
+    data class TransferDone(val id: ByteArray, val peer: ByteArray, val stage: Int) : Frame()
 
     fun encode(): ByteArray {
         val w = PostcardWriter()
@@ -195,6 +207,42 @@ sealed class Frame {
                 w.writeVarint(25)
                 w.writeFixedBytes(target, 16)
             }
+            is ClusterRelays -> {
+                w.writeVarint(26)
+                w.writeVarint(relays.size.toLong())
+                relays.forEach { ep ->
+                    w.writeString(ep.addr)
+                    w.writeString(ep.fingerprint)
+                }
+                w.writeBytes(ticket)
+                w.writeVarint(expiresUnix)
+            }
+            is RelayLogin -> {
+                w.writeVarint(27)
+                w.writeString(username)
+                w.writeFixedBytes(deviceId, 16)
+                w.writeBytes(ticket)
+                w.writeVarint(expiresUnix)
+            }
+            is ClipChunkSeq -> {
+                w.writeVarint(28)
+                w.writeFixedBytes(id, 16)
+                w.writeVarint(seq.toLong() and 0xFFFFFFFFL)
+                w.writeBool(last)
+                w.writeBytes(data)
+            }
+            is RelayRoute -> {
+                w.writeVarint(29)
+                w.writeFixedBytes(id, 16)
+                if (target == null) w.writeByte(0) else { w.writeByte(1); w.writeFixedBytes(target, 16) }
+            }
+            ClusterRelaysReq -> w.writeVarint(30)
+            is TransferDone -> {
+                w.writeVarint(31)
+                w.writeFixedBytes(id, 16)
+                w.writeFixedBytes(peer, 16)
+                w.writeByte(stage)
+            }
         }
         return w.toByteArray()
     }
@@ -235,11 +283,29 @@ sealed class Frame {
                 23 -> DirectStart(r.readFixedBytes(16), r.readFixedBytes(16), r.readFixedBytes(16), r.readFixedBytes(PREFIX_SIZE))
                 24 -> DirectReject(r.readFixedBytes(16), r.readString())
                 25 -> KickDevice(r.readFixedBytes(16))
+                26 -> {
+                    val n = r.readVarint().toInt()
+                    ClusterRelays(
+                        relays = List(n) { RelayEndpoint(r.readString(), r.readString()) },
+                        ticket = r.readBytes(),
+                        expiresUnix = r.readVarint(),
+                    )
+                }
+                27 -> RelayLogin(r.readString(), r.readFixedBytes(16), r.readBytes(), r.readVarint())
+                28 -> ClipChunkSeq(r.readFixedBytes(16), r.readVarint().toInt(), r.readBool(), r.readBytes())
+                29 -> RelayRoute(r.readFixedBytes(16), if (r.readByte() == 0) null else r.readFixedBytes(16))
+                30 -> ClusterRelaysReq
+                31 -> TransferDone(r.readFixedBytes(16), r.readFixedBytes(16), r.readByte())
                 else -> throw IllegalArgumentException("Unknown Frame tag: $tag")
             }
         }
     }
 }
+
+data class RelayEndpoint(
+    val addr: String,
+    val fingerprint: String,
+)
 
 data class DeviceEntry(
     val deviceId: ByteArray,

@@ -149,14 +149,17 @@ class StreamEncryptor private constructor(
     private var counter = 0L
     private var done = false
 
-    fun seal(chunk: ByteArray, last: Boolean): ByteArray {
+    fun seal(chunk: ByteArray, last: Boolean): ByteArray = sealIndexed(chunk, last).second
+
+    fun sealIndexed(chunk: ByteArray, last: Boolean): Pair<Int, ByteArray> {
         check(!done) { "Stream already finished" }
         require(chunk.size <= CHUNK_SIZE) { "Chunk too large: ${chunk.size}" }
+        val seq = counter.toInt()
         val nonce = SyCrypto.buildNonce24(prefix, counter, last)
         val ct = SyCrypto.xChaCha20Poly1305(true, encKey, nonce, aad, chunk, cipher)
         counter++
         if (last) done = true
-        return ct
+        return seq to ct
     }
 
     companion object {
@@ -174,14 +177,21 @@ class StreamDecryptor(
     private var counter = 0L
     private var done = false
 
+    @Synchronized
     fun open(chunk: ByteArray, last: Boolean): ByteArray {
         check(!done) { "Stream already finished" }
-        require(chunk.size <= CHUNK_SIZE + TAG_SIZE) { "Ciphertext chunk too large: ${chunk.size}" }
-        val nonce = SyCrypto.buildNonce24(prefix, counter, last)
-        val pt = SyCrypto.xChaCha20Poly1305(false, encKey, nonce, aad, chunk, cipher)
+        val pt = openAt(counter.toInt(), chunk, last)
         counter++
         if (last) done = true
         return pt
+    }
+
+    /** Statelessly decrypt a chunk at an arbitrary 0-based sequence index. */
+    @Synchronized
+    fun openAt(seq: Int, chunk: ByteArray, last: Boolean): ByteArray {
+        require(chunk.size <= CHUNK_SIZE + TAG_SIZE) { "Ciphertext chunk too large: ${chunk.size}" }
+        val nonce = SyCrypto.buildNonce24(prefix, seq.toLong() and 0xFFFFFFFFL, last)
+        return SyCrypto.xChaCha20Poly1305(false, encKey, nonce, aad, chunk, cipher)
     }
 
     val isComplete: Boolean get() = done

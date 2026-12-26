@@ -170,6 +170,10 @@ class SyConfig(context: Context) {
         get() = readObj().optInt("history_max_items", 500)
         set(value) = mutate { put("history_max_items", value) }
 
+    var federated: Boolean
+        get() = readObj().optBoolean("federated", false)
+        set(value) = mutate { put("federated", value) }
+
     fun isPaired(): Boolean = server.isNotBlank() && certSha256.length == 64 && username.isNotBlank() && keysFile.exists()
 
     fun saveKeys(keys: Keys) {
@@ -193,6 +197,7 @@ class SyConfig(context: Context) {
             remove("server")
             remove("cert_sha256")
             remove("username")
+            remove("federated")
         }
         keysFile.delete()
     }

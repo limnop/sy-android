@@ -38,6 +38,9 @@ internal object SyncIpc {
         putString("statusText", st.statusText)
         putString("lastSummary", st.lastSummary)
         putLong("historyVersion", st.historyVersion)
+        putString("activeSendIds", st.activeSendIds)
+        putString("activeRecvIds", st.activeRecvIds)
+        putInt("activeRelays", st.activeRelays)
         putLong("processStartMs", processStartMs)
     }
 
@@ -50,6 +53,9 @@ internal object SyncIpc {
             statusText = b.getString("statusText", "未运行"),
             lastSummary = b.getString("lastSummary", "等待剪贴板同步..."),
             historyVersion = b.getLong("historyVersion"),
+            activeSendIds = b.getString("activeSendIds", ""),
+            activeRecvIds = b.getString("activeRecvIds", ""),
+            activeRelays = b.getInt("activeRelays", 0),
         ) to b.getLong("processStartMs", 0L)
 
     fun uploadToBundle(u: UploadState): Bundle = Bundle().apply {
@@ -158,11 +164,13 @@ class SyncServiceClient(context: Context) {
         sendToService(SyncIpc.MSG_KICK_DEVICE, bundle)
     }
 
-    fun requestUpload(target: ByteArray, uris: List<Uri>) {
+    fun requestUpload(target: ByteArray?, uris: List<Uri>) {
         if (uris.isEmpty()) return
         val intent = Intent(appContext, SyncForegroundService::class.java)
             .setAction(SyncForegroundService.ACTION_DIRECT_UPLOAD)
-            .putExtra(SyncForegroundService.EXTRA_TARGET, target)
+            .apply {
+                if (target != null) putExtra(SyncForegroundService.EXTRA_TARGET, target)
+            }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val clip = ClipData.newRawUri("upload", uris[0])
         for (i in 1 until uris.size) {

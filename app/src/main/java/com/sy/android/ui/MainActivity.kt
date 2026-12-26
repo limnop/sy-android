@@ -56,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,6 +82,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
@@ -267,6 +269,10 @@ private fun SyncTab(
                 SyncForegroundService.start(context)
             }
         } else {
+            var currentServer by remember { mutableStateOf(config.server) }
+            var currentFederated by remember { mutableStateOf(config.federated) }
+            var showServerSwitch by remember { mutableStateOf(false) }
+
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
@@ -280,7 +286,10 @@ private fun SyncTab(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("状态：${serviceState.statusText}", style = MaterialTheme.typography.titleMedium)
                     Text("圈子名：${config.username}", style = MaterialTheme.typography.bodyMedium)
-                    Text("服务器：${config.server}", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "服务器：$currentServer${if (currentFederated) "（联合服务器群）" else ""}",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                     Text("用户名：${config.deviceName}", style = MaterialTheme.typography.bodyMedium)
                     Text("剪贴板后端：${serviceState.backendName}", style = MaterialTheme.typography.bodyMedium)
                     Text(
@@ -289,7 +298,71 @@ private fun SyncTab(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    OutlinedButton(
+                        onClick = { showServerSwitch = true },
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    ) {
+                        Text("切换服务器 / 联合模式（保留当前账号）")
+                    }
                 }
+            }
+
+            if (showServerSwitch) {
+                var pickedIdx by remember {
+                    mutableIntStateOf(
+                        SERVER_PRESETS.indexOfFirst {
+                            it.addr.equals(currentServer, ignoreCase = true) && it.federated == currentFederated
+                        }.let { if (it >= 0) it else 2 }
+                    )
+                }
+                AlertDialog(
+                    onDismissRequest = { showServerSwitch = false },
+                    title = { Text("切换同步服务器") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "无需清除数据或重新配对，切换后自动重连。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            SERVER_PRESETS.forEachIndexed { idx, preset ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    RadioButton(
+                                        selected = pickedIdx == idx,
+                                        onClick = { pickedIdx = idx },
+                                    )
+                                    Column {
+                                        Text(preset.label, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            preset.addr,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            val p = SERVER_PRESETS[pickedIdx]
+                            config.server = p.addr
+                            p.pinnedSha256?.let { config.certSha256 = it }
+                            config.federated = p.federated
+                            currentServer = p.addr
+                            currentFederated = p.federated
+                            showServerSwitch = false
+                            SyncForegroundService.sendAction(context, SyncForegroundService.ACTION_RECONNECT)
+                            Toast.makeText(context, "已切换至：${p.label}", Toast.LENGTH_SHORT).show()
+                        }) { Text("切换并重连") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showServerSwitch = false }) { Text("取消") }
+                    },
+                )
             }
 
             AegisExportCard(config = config)
@@ -439,21 +512,35 @@ private data class ServerPreset(
     val label: String,
     val addr: String,
     val pinnedSha256: String?,
+    val federated: Boolean = false,
 )
 
 private val SERVER_PRESETS = listOf(
     ServerPreset(
-        label = "主服务器 (sync)",
+        label = "国内中继 (sync)",
+        addr = "syclip.limnop.com:7788",
+        pinnedSha256 = "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
+        federated = false,
+    ),
+    ServerPreset(
+        label = "海外中继 (vps)",
         addr = "sy.limnop.com:7788",
         pinnedSha256 = "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
+        federated = false,
+    ),
+    ServerPreset(
+        label = "以 syclip.limnop.com 为核心的联合服务器群",
+        addr = "syclip.limnop.com:7788",
+        pinnedSha256 = "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18",
+        federated = true,
     ),
 )
 
 @Composable
 private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
     val scope = rememberCoroutineScope()
-    // 0..SERVER_PRESETS.lastIndex = preset, -1 = custom server
-    var selectedIdx by remember { mutableIntStateOf(0) }
+    // 0..SERVER_PRESETS.lastIndex = preset, -1 = custom server (default to federated cluster)
+    var selectedIdx by remember { mutableIntStateOf(2) }
     var customServer by remember { mutableStateOf("") }
     var customFingerprint by remember { mutableStateOf<String?>(null) }
     var isRegisterMode by remember { mutableStateOf(false) }
@@ -464,6 +551,7 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
 
     val activeServer = if (selectedIdx in SERVER_PRESETS.indices) SERVER_PRESETS[selectedIdx].addr else customServer
     val activeFingerprint = if (selectedIdx in SERVER_PRESETS.indices) SERVER_PRESETS[selectedIdx].pinnedSha256 else customFingerprint
+    val activeFederated = if (selectedIdx in SERVER_PRESETS.indices) SERVER_PRESETS[selectedIdx].federated else false
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -586,6 +674,7 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
                                     config.server = activeServer
                                     config.certSha256 = activeFingerprint
                                     config.username = username.trim().lowercase()
+                                    config.federated = activeFederated
                                     config.pendingOtpauthUri = null
                                     config.saveKeys(keys)
                                 }.onSuccess {
@@ -622,6 +711,7 @@ private fun PairingCard(config: SyConfig, onPaired: () -> Unit) {
                                     config.server = activeServer
                                     config.certSha256 = activeFingerprint
                                     config.username = username.trim().lowercase()
+                                    config.federated = activeFederated
                                     config.pendingOtpauthUri = res.otpauthUri
                                     config.saveKeys(res.keys)
                                 }.onSuccess {
@@ -758,10 +848,39 @@ private fun fmtJoined(unixSec: Long): String =
 private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val probeState by serviceClient.probeState.collectAsStateWithLifecycle()
+    val serviceState by serviceClient.state.collectAsStateWithLifecycle()
     val sessionStart by serviceClient.serviceStartMs.collectAsStateWithLifecycle()
     val selfId = remember { config.deviceIdBytes().toHex() }
-    val server = remember { config.server }
+    val server = config.server
+    val serverNodeId = "__server__"
     val density = LocalDensity.current
+
+    // Real-time data-flow edges:
+    // - sendIds: devices currently pushing data to server (device -> server)
+    // - recvIds: devices currently receiving data from server (server -> device)
+    val sendIds = remember(serviceState.activeSendIds) {
+        serviceState.activeSendIds.split(',').filter { it.isNotEmpty() }.toSet()
+    }
+    val recvIds = remember(serviceState.activeRecvIds) {
+        serviceState.activeRecvIds.split(',').filter { it.isNotEmpty() }.toSet()
+    }
+    val hasFlow = sendIds.isNotEmpty() || recvIds.isNotEmpty()
+    var routePhase by remember { mutableFloatStateOf(-1f) }
+    LaunchedEffect(hasFlow, lifecycleOwner) {
+        if (!hasFlow) {
+            routePhase = -1f
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var p = 0f
+            while (true) {
+                routePhase = p
+                delay(42L) // ~24 fps: smooth yet minimal CPU/battery overhead
+                p = (p + 0.045f) % 1f
+            }
+        }
+        routePhase = -1f
+    }
 
     var selectedId by remember { mutableStateOf<String?>(null) }
     var kickConfirm by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -848,7 +967,8 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
     ) { uris: List<Uri> ->
         val t = uploadTarget
         if (t != null && uris.isNotEmpty()) {
-            serviceClient.requestUpload(t.hexToBytes(), uris)
+            val targetBytes = if (t == serverNodeId) null else t.hexToBytes()
+            serviceClient.requestUpload(targetBytes, uris)
         }
         uploadTarget = null
     }
@@ -868,13 +988,66 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
                 Offset(cx + rx * cos(angle).toFloat(), cy + ry * sin(angle).toFloat())
             }
             Canvas(Modifier.fillMaxSize()) {
+                val center = Offset(cx, cy)
                 positions.forEach { p ->
                     drawLine(
-                        Color(0xFFBDBDBD), Offset(cx, cy), p,
+                        Color(0xFFBDBDBD), center, p,
                         strokeWidth = 1.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f)),
                     )
                 }
+
+                // Real-time data-flow animation (minimal):
+                // Each active sender draws `sender -> server`; each active receiver draws `server -> receiver`.
+                // Each segment stops independently as soon as that half of the data flow finishes.
+                val u = routePhase
+                if (u >= 0f && hasFlow) {
+                    val sendColor = Color(0xFF2979FF)
+                    val recvColor = Color(0xFF00C853)
+
+                    fun drawSegment(a: Offset, b: Offset, color: Color) {
+                        drawLine(
+                            color = color.copy(alpha = 0.50f),
+                            start = a, end = b,
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        val dot = Offset(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u)
+                        drawCircle(color = color, radius = 3.5.dp.toPx(), center = dot)
+                    }
+
+                    fun drawNodeLight(pt: Offset, color: Color, strength: Float) {
+                        if (strength <= 0.02f) return
+                        drawCircle(
+                            color = color.copy(alpha = strength * 0.70f),
+                            radius = 20.dp.toPx(),
+                            center = pt,
+                            style = Stroke(width = 2.dp.toPx()),
+                        )
+                    }
+
+                    var serverLit = false
+                    devices.forEachIndexed { i, dev ->
+                        val p = positions[i]
+                        if (dev.deviceId in sendIds) {
+                            drawSegment(p, center, sendColor)
+                            drawNodeLight(p, sendColor, 1f - u)
+                            if (!serverLit) {
+                                drawNodeLight(center, sendColor, u)
+                                serverLit = true
+                            }
+                        }
+                        if (dev.deviceId in recvIds) {
+                            drawSegment(center, p, recvColor)
+                            drawNodeLight(p, recvColor, u)
+                            if (!serverLit) {
+                                drawNodeLight(center, recvColor, 1f - u)
+                                serverLit = true
+                            }
+                        }
+                    }
+                }
+
                 // Expanding ripples around animating nodes (icon stays fixed).
                 val start = animStartMs
                 val elapsed = animElapsedMs
@@ -900,14 +1073,19 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
                     }
                 }
             }
+            val isServerSel = selectedId == serverNodeId
             Column(
                 Modifier
-                    .offset { IntOffset((cx - with(density) { 40.dp.toPx() }).toInt(), (cy - with(density) { 24.dp.toPx() }).toInt()) }
-                    .width(80.dp),
+                    .offset { IntOffset((cx - with(density) { 44.dp.toPx() }).toInt(), (cy - with(density) { 28.dp.toPx() }).toInt()) }
+                    .width(88.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isServerSel) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent)
+                    .clickable { selectedId = if (isServerSel) null else serverNodeId }
+                    .padding(4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Icon(SyIcons.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("服务器", fontSize = 12.sp)
+                Text(if (config.federated && serviceState.activeRelays > 0) "联合群" else "服务器", fontSize = 12.sp)
                 Text(server, fontSize = 9.sp, color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             devices.forEachIndexed { i, dev ->
@@ -934,6 +1112,53 @@ private fun DevicesTab(config: SyConfig, serviceClient: SyncServiceClient) {
                     )
                     Text(dev.name + if (isSelf) "·本机" else "", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(label, fontSize = 9.sp, color = color, maxLines = 1)
+                }
+            }
+            if (selectedId == serverNodeId) {
+                var srvCardSize by remember { mutableStateOf(IntSize.Zero) }
+                val marginPx = with(density) { 8.dp.toPx() }
+                val cardW = if (srvCardSize.width > 0) srvCardSize.width.toFloat() else with(density) { 208.dp.toPx() }
+                val cardH = if (srvCardSize.height > 0) srvCardSize.height.toFloat() else with(density) { 210.dp.toPx() }
+                val bxPx = (cx - cardW / 2f).coerceIn(marginPx, (wPx - cardW - marginPx).coerceAtLeast(marginPx))
+                val aboveY = cy - with(density) { 36.dp.toPx() } - cardH
+                val belowY = cy + with(density) { 36.dp.toPx() }
+                val byPx = (if (aboveY >= marginPx) aboveY else belowY)
+                    .coerceIn(marginPx, (hPx - cardH - marginPx).coerceAtLeast(marginPx))
+                Card(
+                    Modifier
+                        .offset { IntOffset(bxPx.toInt(), byPx.toInt()) }
+                        .width(208.dp)
+                        .heightIn(max = (maxHeight - 16.dp).coerceAtLeast(120.dp))
+                        .onSizeChanged { srvCardSize = it }
+                        .zIndex(10f),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
+                ) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("服务器状态", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { selectedId = null }, modifier = Modifier.size(20.dp)) {
+                                Icon(SyIcons.Close, contentDescription = "关闭", modifier = Modifier.size(14.dp))
+                            }
+                        }
+                        Text("地址: $server", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "连接: ${serviceState.statusText}",
+                            fontSize = 11.sp,
+                            color = if (serviceState.connected) Color(0xFF00C853) else Color(0xFFD32F2F),
+                        )
+                        Text(
+                            "模式: ${if (config.federated) "联合服务器群（主+${serviceState.activeRelays}）" else "单服务器"}",
+                            fontSize = 11.sp,
+                        )
+                        Text("圈子: ${config.username}（${devices.size} 台设备）", fontSize = 11.sp, color = Color.Gray)
+                        Button(
+                            onClick = { uploadTarget = serverNodeId; uploadPicker.launch(arrayOf("*/*")) },
+                            enabled = serviceState.connected && upload.phase != "active",
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        ) {
+                            Text("发送文件给所有设备", fontSize = 12.sp)
+                        }
+                    }
                 }
             }
             val selIdx = devices.indexOfFirst { it.deviceId == selectedId }
